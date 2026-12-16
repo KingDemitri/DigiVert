@@ -1,0 +1,185 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+# The repo is public, so standard runners are free: every push builds and checks everything, Mac included.
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev \
+            libxext-dev libxrender-dev libxcomposite-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev xvfb openbox unzip gdb valgrind
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DDIGIVERT_BUILD_TESTS=ON -DCMAKE_CXX_FLAGS="-g" 
+      - name: Build test apps + VST3
+        run: cmake --build build --target DigivertTest DigivertEngineTest Digivert_VST3 -j4
+      - name: Run tests
+        run: |
+          mkdir -p testout
+          build/DigivertEngineTest
+          xvfb-run -a build/DigivertTest_artefacts/Release/DigivertTest "$PWD/testout"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-output
+          path: testout
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-vst3
+          path: build/Digivert_artefacts/Release/VST3
+
+  pluginval-linux:
+    # split from the tests so the builds and the basic pass come back first; one job per seed, all at once
+    needs: test-linux
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [1, 42, 9001]
+    steps:
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2t64 libx11-6 libxrandr2 libxinerama1 libxcursor1 libxext6 libxrender1 libxcomposite1 \
+            libfreetype6 libfontconfig1 libgl1 xvfb openbox unzip gdb valgrind
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-vst3
+          path: vst3
+      - name: "pluginval (strictness 10, seed ${{ matrix.seed }})"
+        run: |
+          curl -sSL -o pv.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Linux.zip
+          unzip -o -q pv.zip && chmod +x pluginval
+          seed=${{ matrix.seed }}
+          # under gdb: a crash prints every thread's stack instead of just "Segmentation fault"
+          if ! xvfb-run -a sh -c "openbox & sleep 1; gdb -q -batch -return-child-result -ex 'set pagination off' -ex run -ex 'thread apply all bt 25' --args ./pluginval --strictness-level 10 --validate-in-process --random-seed $seed --timeout-ms 900000 --validate vst3/Digivert.vst3"; then
+            echo "=== failed: rerunning seed $seed under valgrind to find the first bad memory access"
+            xvfb-run -a sh -c "openbox & sleep 1; valgrind --error-limit=no --num-callers=30 ./pluginval --strictness-level 10 --validate-in-process --random-seed $seed --timeout-ms 3000000 --validate vst3/Digivert.vst3" 2>&1 | grep -A30 -E "Invalid|uninitialised|Mismatched|ERROR SUMMARY" | head -200
+            exit 1
+          fi
+
+  asan-linux:
+    # pluginval against an AddressSanitizer build: catches heap corruption where it happens, not at exit
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev \
+            libxext-dev libxrender-dev libxcomposite-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev xvfb openbox unzip
+      - name: Configure (ASan)
+        run: cmake -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer -g"
+      - name: Build VST3
+        run: cmake --build build --target Digivert_VST3 -j4
+      - name: "pluginval under ASan (several seeds, twice each)"
+        run: |
+          curl -sSL -o pv.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Linux.zip
+          unzip -o -q pv.zip && chmod +x pluginval
+          export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1
+          for seed in 1 42 9001 1 42 9001; do
+            echo "=== seed $seed"
+            xvfb-run -a sh -c "openbox & sleep 1; LD_PRELOAD=$(gcc -print-file-name=libasan.so) ./pluginval --strictness-level 10 --validate-in-process --random-seed $seed --timeout-ms 1800000 --validate build/Digivert_artefacts/RelWithDebInfo/VST3/Digivert.vst3" 2>&1 | tail -150 || exit 1
+          done
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -B build -A x64
+      - name: Build VST3
+        run: cmake --build build --config Release --target Digivert_VST3 --parallel
+      - name: Enable crash dumps
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force D:\dumps | Out-Null
+          reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps" /v DumpFolder /t REG_EXPAND_SZ /d D:\dumps /f
+          reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps" /v DumpType /t REG_DWORD /d 2 /f
+      - name: "pluginval (strictness 10, several seeds)"
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip -OutFile pv.zip
+          Expand-Archive pv.zip -DestinationPath pv -Force
+          # pluginval is a GUI-subsystem exe: PowerShell's & does not wait for it, so use Start-Process -Wait
+          foreach ($seed in 1, 42, 9001) {
+            Write-Host "=== seed $seed"
+            $p = Start-Process -FilePath ".\pv\pluginval.exe" -NoNewWindow -Wait -PassThru -ArgumentList @(
+              "--strictness-level", "10", "--validate-in-process", "--random-seed", "$seed", "--timeout-ms", "900000",
+              "--output-dir", "pv_logs", "--validate", "build\Digivert_artefacts\Release\VST3\Digivert.vst3")
+            Write-Host ("pluginval exit code: {0}" -f $p.ExitCode)
+            if ($p.ExitCode -ne 0) { exit 1 }
+          }
+      - name: "pluginval under the debugger (seed 1): print the stack where it dies"
+        if: failure()
+        shell: pwsh
+        run: |
+          $cdb = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Debuggers" -Recurse -Filter cdb.exe -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          if (-not $cdb) { Write-Host "cdb not found"; exit 0 }
+          @(
+            'sxe -c ".echo === ACCESS VIOLATION ===; .ecxr; kp 60; q" av',
+            'sxe -c ".echo === STACK OVERFLOW ===; kp 60; q" sov',
+            'sxe -c ".echo === FAST FAIL / ABORT ===; kp 60; q" c0000409',
+            'sxe -c ".echo === BREAKPOINT ===; kp 60; q" bpe',
+            'sxe -c ".echo === PROCESS EXIT ===; kp 60; q" epr',
+            'g'
+          ) | Set-Content pv.cdb
+          & $cdb.FullName -o -g -G -y "$env:GITHUB_WORKSPACE\build" -cf pv.cdb .\pv\pluginval.exe --strictness-level 10 --validate-in-process --random-seed 1 --timeout-ms 900000 --validate "build\Digivert_artefacts\Release\VST3\Digivert.vst3" 2>&1 | Select-Object -Last 220
+      - name: Analyse crash dump
+        if: failure()
+        shell: pwsh
+        run: |
+          $cdb = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Debuggers" -Recurse -Filter cdb.exe -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          $dumps = Get-ChildItem D:\dumps -Filter *.dmp -ErrorAction SilentlyContinue
+          if (-not $cdb) { Write-Host "cdb not found"; exit 0 }
+          foreach ($d in $dumps) {
+            Write-Host "=== $($d.Name)"
+            & $cdb.FullName -z $d.FullName -y "srv*;$env:GITHUB_WORKSPACE\build" -c ".ecxr; kp 60; !analyze -v; q" | Select-Object -Last 160
+          }
+          Get-ChildItem pv_logs -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== $($_.Name)"; Get-Content $_.FullName -Tail 80 }
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: windows-crash-dumps
+          path: |
+            D:\dumps
+            pv_logs
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item -Recurse "build/Digivert_artefacts/Release/VST3/Digivert.vst3" dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Digivert-Windows-VST3
+          path: dist
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: "Configure (universal: Apple Silicon + Intel)"
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+      - name: Build VST3 + AU
+        run: cmake --build build --target Digivert_VST3 Digivert_AU -j4
+      - name: Ad-hoc sign and collect
+        run: |
+          mkdir -p dist
+          cp -R build/Digivert_artefacts/Release/VST3/Digivert.vst3 dist/
+          cp -R build/Digivert_artefacts/Release/AU/Digivert.component dist/
+          codesign --force --deep -s - dist/Digivert.vst3
+          codesign --force --deep -s - dist/Digivert.component
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Digivert-macOS
+          path: dist
