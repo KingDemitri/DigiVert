@@ -38,7 +38,8 @@ bool DigivertProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
 void DigivertProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     engine.prepare((float)sampleRate, std::max(samplesPerBlock, 32));
     // kit samples are generated at the current rate
-    for (int t = 0; t < 8; ++t) { const juce::ScopedLock l(stateLock); if (samplePaths[t].startsWith("kit:")) engine.setTrackSample(t, makeKitSample(t, sampleRate)); }
+    const juce::ScopedLock l(stateLock);
+    for (int k = 1; k < POOL; ++k) if (poolPaths[k].startsWith("kit:")) engine.setPoolSample(k, makeKitSample(poolPaths[k].substring(4).getIntValue(), sampleRate));
 }
 
 void DigivertProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) {
@@ -91,30 +92,244 @@ void DigivertProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
 }
 
 // ---------------- samples ----------------
-bool DigivertProcessor::loadSample(int track, const juce::File& f) {
+SamplePtr DigivertProcessor::readSample(const juce::String& path, juce::StringPairArray* meta) {
+    const juce::ScopedLock l(stateLock);   // the cache is shared with host threads (setStateInformation)
+    if (!meta) { auto it = sampleCache.find(path); if (it != sampleCache.end()) if (auto sp = it->second.lock()) return sp; }
+    const juce::File f(path);
     std::unique_ptr<juce::AudioFormatReader> r(formats.createReaderFor(f));
-    if (!r || r->lengthInSamples < 8) return false;
-    const int len = (int)std::min<juce::int64>(r->lengthInSamples, (juce::int64)(r->sampleRate * 60 * 45));
+    if (!r || r->lengthInSamples < 8) return nullptr;
+    if (meta) *meta = r->metadataValues;
+    const int len = (int)std::min<juce::int64>(r->lengthInSamples, (juce::int64)(r->sampleRate * 60 * 20));
     juce::AudioBuffer<float> b((int)std::min<unsigned>(2, r->numChannels), len);
     r->read(&b, 0, len, 0, true, true);
     auto s = std::make_shared<Sample>(); s->sr = r->sampleRate;
     s->L.assign(b.getReadPointer(0), b.getReadPointer(0) + len);
     if (b.getNumChannels() > 1) s->R.assign(b.getReadPointer(1), b.getReadPointer(1) + len);
-    { const juce::ScopedLock l(stateLock); graveyard.push_back(std::atomic_load(&engine.sample[track])); samplePaths[track] = f.getFullPathName(); sampleNames[track] = f.getFileNameWithoutExtension(); }
-    engine.setTrackSample(track, s);
-    return true;
+    analyseSample(*s);
+    SamplePtr sp = s; sampleCache[path] = sp;
+    if (sampleCache.size() > 4096) for (auto it = sampleCache.begin(); it != sampleCache.end();) it = it->second.expired() ? sampleCache.erase(it) : std::next(it);
+    return sp;
+}
+
+void DigivertProcessor::setPool(int slot, const juce::String& path, SamplePtr s, const juce::String& name) {
+    if (slot <= 0 || slot >= POOL) return;
+    poolPaths[slot] = path; poolNames[slot] = name;
+    engine.setPoolSample(slot, std::move(s));
+}
+
+int DigivertProcessor::freeSlot() const { for (int k = 9; k < POOL; ++k) if (poolPaths[k].isEmpty()) return k; return 0; }
+
+int DigivertProcessor::loadSample(int track, const juce::File& f, int lockStep) {
+    if (track < 0 || track >= 8) return 0;
+    auto s = readSample(f.getFullPathName()); if (!s) return 0;
+    int slot = 0;
+    {   const juce::ScopedLock l(stateLock);
+        for (int k = 1; k < POOL; ++k) if (poolPaths[k] == f.getFullPathName()) { slot = k; break; }      // already in the pool
+        if (!slot) slot = freeSlot();
+        if (!slot) { slot = juce::jlimit(1, POOL - 1, (int)std::round(engine.base[track][SLOT].load())); }  // pool full: replace this track's slot
+        if (poolPaths[slot] != f.getFullPathName()) setPool(slot, f.getFullPathName(), s, f.getFileNameWithoutExtension()); }
+    if (lockStep >= 0) { auto& st = uiPat.t[track].steps[lockStep]; if (st.empty()) st.kind = 2; st.setLock(SLOT, (float)slot); patternChanged(); }
+    else engine.base[track][SLOT].store((float)slot);
+    return slot;
 }
 
 void DigivertProcessor::useKitSample(int t) {
-    { const juce::ScopedLock l(stateLock); graveyard.push_back(std::atomic_load(&engine.sample[t])); samplePaths[t] = "kit:" + juce::String(t); sampleNames[t] = kKitNames[t]; }
-    engine.setTrackSample(t, makeKitSample(t, engine.sr));
+    if (t < 0 || t >= 8) return;
+    { const juce::ScopedLock l(stateLock); if (poolPaths[t + 1] != "kit:" + juce::String(t)) setPool(t + 1, "kit:" + juce::String(t), makeKitSample(t, engine.sr), kKitNames[t]); }
+    engine.base[t][SLOT].store((float)(t + 1));
+}
+
+juce::String DigivertProcessor::sampleName(int t) const {
+    if (t < 0 || t >= 8) return {};
+    const int m = engine.machineOf(t);
+    const juce::ScopedLock l(stateLock);
+    if (m == M_MULTI || m == M_SUB) return insts[t].empty() ? juce::String("(no instrument)") : insts[t].name;
+    const int slot = (int)std::round(engine.base[t][SLOT].load());
+    return slot > 0 && slot < POOL ? (poolNames[slot].isEmpty() ? juce::String("(empty slot)") : poolNames[slot]) : juce::String("OFF");
+}
+
+// ---------------- instruments ----------------
+int DigivertProcessor::noteFromName(const juce::String& fileName) {
+    // last note name in the name (C4 = MIDI 60, as in SFZ and on Elektron boxes), or a trailing MIDI number
+    const juce::String n = fileName.toUpperCase();
+    static const int base[7] = {9, 11, 0, 2, 4, 5, 7};   // A B C D E F G
+    int found = -1;
+    for (int i = 0; i < n.length(); ++i) {
+        const juce::juce_wchar c = n[i]; if (c < 'A' || c > 'G') continue;
+        if (i > 0 && juce::CharacterFunctions::isLetter(n[i - 1])) continue;
+        int j = i + 1, semi = base[c - 'A'];
+        if (j < n.length() && (n[j] == '#' || n[j] == 'S')) { ++semi; ++j; } else if (j < n.length() && fileName[j] == 'b') { --semi; ++j; }
+        bool neg = false; if (j < n.length() && n[j] == '-') { neg = true; ++j; }
+        if (j >= n.length() || !juce::CharacterFunctions::isDigit(n[j])) continue;
+        const int oct = (n[j] - '0') * (neg ? -1 : 1); ++j;
+        if (j < n.length() && juce::CharacterFunctions::isLetterOrDigit(n[j])) continue;
+        found = juce::jlimit(0, 127, (oct + 1) * 12 + semi);
+    }
+    if (found < 0) { auto digits = n.retainCharacters("0123456789"); int k = n.length() - 1; juce::String tail;
+        while (k >= 0 && juce::CharacterFunctions::isDigit(n[k])) tail = juce::String::charToString(n[k--]) + tail;
+        if (tail.isNotEmpty() && tail.length() <= 3 && tail.getIntValue() <= 127 && (k < 0 || !juce::CharacterFunctions::isLetter(n[k]))) found = tail.getIntValue(); (void)digits; }
+    return found;
+}
+
+static int sfzNote(const juce::String& v) {
+    if (v.containsOnly("0123456789-")) return juce::jlimit(0, 127, v.getIntValue());
+    return DigivertProcessor::noteFromName(v);
+}
+
+bool DigivertProcessor::parseSfz(const juce::File& f, InstSpec& out, juce::String& err) {
+    juce::String txt = f.loadFileAsString();
+    // strip comments
+    juce::String clean; bool inBlock = false;
+    for (int i = 0; i < txt.length(); ++i) {
+        if (inBlock) { if (txt[i] == '*' && i + 1 < txt.length() && txt[i + 1] == '/') { inBlock = false; ++i; } continue; }
+        if (txt[i] == '/' && i + 1 < txt.length() && txt[i + 1] == '/') { while (i < txt.length() && txt[i] != '\n') ++i; clean << '\n'; continue; }
+        if (txt[i] == '/' && i + 1 < txt.length() && txt[i + 1] == '*') { inBlock = true; ++i; continue; }
+        clean << juce::String::charToString(txt[i]);
+    }
+    using KV = std::map<juce::String, juce::String>;
+    KV control, global, master, group, region; int scope = 0; // 1 control 2 global 3 master 4 group 5 region
+    struct Reg { KV kv; }; std::vector<Reg> regs;
+    auto flushRegion = [&] { if (scope == 5) { KV m = global; for (auto& kv : master) m[kv.first] = kv.second; for (auto& kv : group) m[kv.first] = kv.second; for (auto& kv : region) m[kv.first] = kv.second; regs.push_back({m}); region.clear(); } };
+    auto lines = juce::StringArray::fromLines(clean);
+    for (auto line : lines) {
+        line = line.trim(); int i = 0;
+        while (i < line.length()) {
+            if (line[i] == '<') { const int e = line.indexOfChar(i, '>'); if (e < 0) break; const auto h = line.substring(i + 1, e).trim();
+                flushRegion();
+                if (h == "control") scope = 1; else if (h == "global") { scope = 2; global.clear(); } else if (h == "master") { scope = 3; master.clear(); group.clear(); }
+                else if (h == "group") { scope = 4; group.clear(); } else if (h == "region") { scope = 5; region.clear(); }
+                else if (h == "curve") scope = 0;
+                else { err = "unsupported header <" + h + ">"; return false; }
+                i = e + 1; continue; }
+            if (juce::CharacterFunctions::isWhitespace(line[i])) { ++i; continue; }
+            const int eq = line.indexOfChar(i, '='); if (eq < 0) break;
+            const auto key = line.substring(i, eq).trim();
+            // the value runs to the next "word=" or "<" (sample names may contain spaces)
+            int j = eq + 1, end = line.length();
+            for (int k = j; k < line.length(); ++k) {
+                if (line[k] == '<') { end = k; break; }
+                if (juce::CharacterFunctions::isWhitespace(line[k])) { int w = k + 1; while (w < line.length() && (juce::CharacterFunctions::isLetterOrDigit(line[w]) || line[w] == '_')) ++w; if (w < line.length() && w > k + 1 && line[w] == '=') { end = k; break; } }
+            }
+            const auto val = line.substring(j, end).trim();
+            KV* tgt = scope == 1 ? &control : scope == 2 ? &global : scope == 3 ? &master : scope == 4 ? &group : scope == 5 ? &region : nullptr;
+            if (tgt) (*tgt)[key] = val;
+            i = end;
+        }
+    }
+    flushRegion();
+    const juce::File dir = f.getParentDirectory().getChildFile(control.count("default_path") ? control["default_path"].replace("\\", "/") : juce::String());
+    const int noteOff = (control.count("note_offset") ? control["note_offset"].getIntValue() : 0) + 12 * (control.count("octave_offset") ? control["octave_offset"].getIntValue() : 0);
+    struct Flat { RegSpec r; int lo, hi, seq; bool rand; };
+    std::vector<Flat> flat;
+    for (auto& rg : regs) {
+        auto& kv = rg.kv; if (!kv.count("sample")) continue;
+        int root = -1; if (kv.count("pitch_keycenter") && kv["pitch_keycenter"] != "sample") root = sfzNote(kv["pitch_keycenter"]); else if (kv.count("key")) root = sfzNote(kv["key"]);
+        if (root < 0) continue;
+        Flat fl; fl.r.path = dir.getChildFile(kv["sample"].replace("\\", "/")).getFullPathName(); fl.r.root = juce::jlimit(0, 127, root + noteOff);
+        fl.lo = kv.count("lovel") ? kv["lovel"].getIntValue() : 0; fl.hi = kv.count("hivel") ? kv["hivel"].getIntValue() : 127;
+        fl.seq = kv.count("seq_position") ? kv["seq_position"].getIntValue() : 0;
+        fl.rand = kv.count("lorand") > 0; if (fl.rand) { fl.r.lorand = kv["lorand"].getFloatValue(); fl.r.hirand = kv.count("hirand") ? kv["hirand"].getFloatValue() : 1.0f; }
+        if (kv.count("offset")) fl.r.st = kv["offset"].getDoubleValue();
+        if (kv.count("end")) fl.r.en = kv["end"].getDoubleValue();
+        auto pick = [&](const char* a, const char* b) -> juce::String { return kv.count(a) ? kv[a] : kv.count(b) ? kv[b] : juce::String(); };
+        const auto lsS = pick("loop_start", "loopstart"), leS = pick("loop_end", "loopend"), lm = pick("loop_mode", "loopmode");
+        if (lsS.isNotEmpty()) fl.r.ls = lsS.getDoubleValue(); if (leS.isNotEmpty()) fl.r.le = leS.getDoubleValue();
+        fl.r.loop = (lsS.isNotEmpty() || leS.isNotEmpty() || lm == "loop_sustain" || lm == "loop_continuous") && lm != "no_loop" && lm != "one_shot";
+        if (lm.isEmpty() && lsS.isEmpty()) fl.r.loop = false;   // WAV smpl loops are picked up when the file is read
+        if (kv.count("loop_crossfade")) fl.r.xf = kv["loop_crossfade"].getFloatValue();
+        flat.push_back(fl);
+    }
+    if (flat.empty()) { err = "no playable regions"; return false; }
+    std::sort(flat.begin(), flat.end(), [](const Flat& a, const Flat& b) { return a.r.root != b.r.root ? a.r.root < b.r.root : a.lo != b.lo ? a.lo < b.lo : a.seq < b.seq; });
+    out = InstSpec(); out.name = f.getFileNameWithoutExtension();
+    for (auto& fl : flat) {
+        if (out.zones.empty() || out.zones.back().root != fl.r.root) { ZoneSpec z; z.root = fl.r.root; out.zones.push_back(z); }
+        auto& z = out.zones.back();
+        if (z.layers.empty() || z.layers.back().lo != fl.lo || z.layers.back().hi != fl.hi) { LayerSpec L; L.lo = fl.lo; L.hi = fl.hi; L.rr = fl.rand ? 3 : 0; z.layers.push_back(L); }
+        z.layers.back().regs.push_back(fl.r);
+    }
+    if (out.zones.size() > 128) out.zones.resize(128);
+    return true;
+}
+
+bool DigivertProcessor::buildInstrument(int t, const InstSpec& spec) {
+    auto in = std::make_shared<Instrument>(); in->name = spec.name.toStdString(); in->subtracks = spec.subtracks;
+    int loaded = 0;
+    for (auto& zs : spec.zones) {
+        Zone z; z.root = zs.root;
+        for (auto& ls : zs.layers) {
+            Layer L; L.lo = ls.lo; L.hi = ls.hi; L.rr = ls.rr;
+            for (auto& rs : ls.regs) {
+                juce::StringPairArray meta; Region r;
+                auto it = sampleCache.find(rs.path); SamplePtr sp = it != sampleCache.end() ? it->second.lock() : nullptr;
+                if (!sp) sp = readSample(rs.path, &meta);
+                if (!sp) continue;
+                r.own = sp; r.s = sp.get(); r.root = rs.root; r.st = rs.st; r.en = rs.en; r.ls = rs.ls; r.le = rs.le; r.loop = rs.loop; r.xfadeSec = rs.xf; r.lorand = rs.lorand; r.hirand = rs.hirand;
+                if (!r.loop && rs.ls < 0 && meta.getValue("NumSampleLoops", "0").getIntValue() > 0) {    // loop points stored in the WAV file
+                    r.ls = meta.getValue("Loop0Start", "-1").getDoubleValue(); r.le = meta.getValue("Loop0End", "-1").getDoubleValue(); r.loop = r.le > r.ls && r.ls >= 0; }
+                L.regs.push_back(r); ++loaded;
+            }
+            z.layers.push_back(L);
+        }
+        in->zones.push_back(z);
+    }
+    { const juce::ScopedLock l(stateLock); engine.setInstrument(t, in); }
+    return loaded > 0;
+}
+
+bool DigivertProcessor::loadInstrument(int t, const juce::File& f) {
+    if (t < 0 || t >= 8) return false;
+    const bool sub = engine.machineOf(t) == M_SUB;
+    InstSpec spec; spec.subtracks = sub; juce::String err;
+    auto audioFiles = [&](const juce::File& dir) { auto fs = dir.findChildFiles(juce::File::findFiles, false, "*.wav;*.aif;*.aiff;*.flac");
+        std::sort(fs.begin(), fs.end(), [](const juce::File& a, const juce::File& b) { return a.getFileName().compareNatural(b.getFileName()) < 0; }); return fs; };
+    if (f.hasFileExtension("sfz")) {
+        if (!parseSfz(f, spec, err)) return false;
+        spec.subtracks = sub;
+        if (sub) { // regions in key order become subtracks 1-8
+            InstSpec s8; s8.name = spec.name; s8.subtracks = true;
+            for (auto& z : spec.zones) if (s8.zones.size() < 8) s8.zones.push_back(z);
+            spec = s8;
+        }
+    } else if (f.isDirectory()) {
+        auto fs = audioFiles(f); if (fs.isEmpty()) return false;
+        spec.name = f.getFileName();
+        if (sub) { for (auto& af : fs) { if (spec.zones.size() >= 8) break; ZoneSpec z; LayerSpec L; RegSpec r; r.path = af.getFullPathName(); L.regs.push_back(r); z.layers.push_back(L); spec.zones.push_back(z); } }
+        else {
+            std::map<int, ZoneSpec> byRoot;
+            for (auto& af : fs) { const int n = noteFromName(af.getFileNameWithoutExtension()); if (n < 0) continue;
+                auto& z = byRoot[n]; z.root = n; if (z.layers.empty()) z.layers.emplace_back(); RegSpec r; r.path = af.getFullPathName(); r.root = n; z.layers[0].regs.push_back(r); }   // same note twice = round robin
+            if (byRoot.empty()) return false;
+            for (auto& kv : byRoot) spec.zones.push_back(kv.second);
+        }
+    } else if (f.existsAsFile()) {
+        spec.name = f.getFileNameWithoutExtension(); ZoneSpec z; LayerSpec L; RegSpec r; r.path = f.getFullPathName();
+        const int n = noteFromName(spec.name); r.root = n < 0 ? 60 : n; z.root = r.root; L.regs.push_back(r); z.layers.push_back(L); spec.zones.push_back(z);
+    } else return false;
+    if (!buildInstrument(t, spec)) return false;
+    const juce::ScopedLock l(stateLock); insts[t] = spec; return true;
+}
+
+bool DigivertProcessor::setSubtrackSample(int t, int sub, const juce::File& f) {
+    if (t < 0 || t >= 8 || sub < 0 || sub >= NUM_SUB || !readSample(f.getFullPathName())) return false;
+    InstSpec spec = instSpec(t); spec.subtracks = true; if (spec.name.isEmpty()) spec.name = "My subtracks";
+    while ((int)spec.zones.size() <= sub) spec.zones.emplace_back();
+    ZoneSpec z; LayerSpec L; RegSpec r; r.path = f.getFullPathName(); L.regs.push_back(r); z.layers.push_back(L); spec.zones[(size_t)sub] = z;
+    if (!buildInstrument(t, spec)) return false;
+    const juce::ScopedLock l(stateLock); insts[t] = spec; return true;
+}
+
+void DigivertProcessor::setRoundRobin(int t, int mode) {
+    InstSpec spec = instSpec(t); if (spec.empty()) return;
+    for (auto& z : spec.zones) for (auto& L : z.layers) L.rr = juce::jlimit(0, 4, mode);
+    if (buildInstrument(t, spec)) { const juce::ScopedLock l(stateLock); insts[t] = spec; }
 }
 
 // ---------------- state ----------------
-static juce::String encodeTrack(const TrackSeq& ts) {
+static juce::String encodeSteps(const Step* steps) {
     juce::String s;
     for (int i = 0; i < MAX_STEPS; ++i) {
-        const Step& st = ts.steps[i]; if (st.empty()) continue;
+        const Step& st = steps[i]; if (st.empty()) continue;
         s << i << ',' << (int)st.kind; for (auto n : st.notes) s << ',' << (int)n;
         s << ',' << (int)st.vel << ',' << (int)st.len << ',' << (int)st.prob << ',' << (int)st.cond << ',' << (int)st.micro
           << ',' << (int)st.rtrg << ',' << (int)st.rtim << ',' << (int)st.rvel;
@@ -124,63 +339,131 @@ static juce::String encodeTrack(const TrackSeq& ts) {
     return s;
 }
 static int paramIndex(const juce::String& id) { for (int p = 0; p < NUM_P; ++p) if (id == kParams[p].id) return p; return -1; }
-static void decodeTrack(TrackSeq& ts, const juce::String& s) {
-    for (auto& st : ts.steps) st = Step();
+static void decodeSteps(Step* steps, const juce::String& s) {
+    for (int i = 0; i < MAX_STEPS; ++i) steps[i] = Step();
     for (auto& item : juce::StringArray::fromTokens(s, "|", "")) {
         auto f = juce::StringArray::fromTokens(item, ",", ""); if (f.size() < 14) continue;
         const int i = f[0].getIntValue(); if (i < 0 || i >= MAX_STEPS) continue;
-        Step& st = ts.steps[i]; st.kind = (uint8_t)f[1].getIntValue();
+        Step& st = steps[i]; st.kind = (uint8_t)juce::jlimit(0, 2, f[1].getIntValue());
         for (int k = 0; k < 4; ++k) st.notes[k] = (uint8_t)f[2 + k].getIntValue();
         st.vel = (uint8_t)f[6].getIntValue(); st.len = (uint8_t)f[7].getIntValue(); st.prob = (uint8_t)f[8].getIntValue();
-        st.cond = (uint8_t)f[9].getIntValue(); st.micro = (int8_t)f[10].getIntValue(); st.rtrg = (uint8_t)f[11].getIntValue();
+        st.cond = (uint8_t)juce::jlimit(0, conds().count - 1, f[9].getIntValue()); st.micro = (int8_t)juce::jlimit(-23, 23, f[10].getIntValue()); st.rtrg = (uint8_t)f[11].getIntValue();
         st.rtim = (uint8_t)juce::jlimit(0, 16, f[12].getIntValue()); st.rvel = (uint8_t)f[13].getIntValue();
         for (int k = 14; k < f.size(); ++k) { const int p = paramIndex(f[k].upToFirstOccurrenceOf("=", false, false)); if (p >= 0) st.setLock(p, f[k].fromFirstOccurrenceOf("=", false, false).getFloatValue()); }
     }
 }
+static juce::String encodeSlices(const SliceSet& ss) { juce::String s; for (int i = 0; i < ss.n; ++i) s << ss.st[i] << ':' << ss.en[i] << ':' << ss.lp[i] << ';'; return s; }
+static void decodeSlices(SliceSet& ss, const juce::String& s) {
+    ss = SliceSet();
+    for (auto& it : juce::StringArray::fromTokens(s, ";", "")) { auto f = juce::StringArray::fromTokens(it, ":", ""); if (f.size() < 3 || ss.n >= MAX_SLICES) continue;
+        ss.st[ss.n] = juce::jlimit(0.0f, 1.0f, f[0].getFloatValue()); ss.en[ss.n] = juce::jlimit(0.0f, 1.0f, f[1].getFloatValue()); ss.lp[ss.n] = juce::jlimit(0.0f, 1.0f, f[2].getFloatValue()); ++ss.n; }
+}
 
 juce::String DigivertProcessor::stateString() {
-    juce::XmlElement x("DIGIVERT"); x.setAttribute("version", 1);
+    juce::XmlElement x("DIGIVERT"); x.setAttribute("version", 2);
     auto* ps = x.createNewChildElement("PARAMS");
     for (int t = 0; t < NUM_TRACKS; ++t) {
         juce::String s;
         for (int p = 0; p < NUM_P; ++p) { if (p == LEVEL) continue; const float v = engine.base[t][p].load(); if (std::fabs(v - Engine::defVal(t, p)) > 1e-6f) s << kParams[p].id << '=' << v << ';'; }
         ps->setAttribute("t" + juce::String(t), s);
     }
+    for (int t = 0; t < 8; ++t) for (int sb = 0; sb < NUM_SUB; ++sb) {
+        juce::String s;
+        for (int p = 0; p < NUM_P; ++p) { if (!perSub(p)) continue; const float v = engine.subBase[t][sb][p].load(); if (std::fabs(v - kParams[p].def) > 1e-6f) s << kParams[p].id << '=' << v << ';'; }
+        if (s.isNotEmpty()) ps->setAttribute("t" + juce::String(t) + "s" + juce::String(sb), s);
+    }
     auto* pt = x.createNewChildElement("PATTERN");
     { const juce::SpinLock::ScopedLockType l(patLock);
       pt->setAttribute("swing", uiPat.swing);
-      for (int t = 0; t < NUM_TRACKS; ++t) { auto* e = pt->createNewChildElement("T"); e->setAttribute("len", uiPat.t[t].length); e->setAttribute("spd", uiPat.t[t].speed); e->setAttribute("steps", encodeTrack(uiPat.t[t])); } }
-    auto* sm = x.createNewChildElement("SAMPLES");
-    { const juce::ScopedLock l(stateLock); for (int t = 0; t < 8; ++t) sm->setAttribute("s" + juce::String(t), samplePaths[t]); }
+      for (int t = 0; t < NUM_TRACKS; ++t) {
+          auto* e = pt->createNewChildElement("T"); e->setAttribute("len", uiPat.t[t].length); e->setAttribute("spd", uiPat.t[t].speed); e->setAttribute("steps", encodeSteps(uiPat.t[t].steps));
+          if (t < 8) { for (int sb = 0; sb < NUM_SUB; ++sb) { const auto enc = encodeSteps(uiPat.sub[t][sb]); if (enc.isNotEmpty()) e->setAttribute("sub" + juce::String(sb), enc); }
+                       if (uiPat.slices[t].n > 0) e->setAttribute("slices", encodeSlices(uiPat.slices[t])); }
+      } }
+    auto* pool = x.createNewChildElement("POOL");
+    const juce::ScopedLock l(stateLock);
+    for (int k = 1; k < POOL; ++k) if (poolPaths[k].isNotEmpty()) pool->setAttribute("p" + juce::String(k), poolPaths[k]);
+    for (int t = 0; t < 8; ++t) {
+        const auto& sp = insts[t]; if (sp.empty()) continue;
+        auto* ie = x.createNewChildElement("INST"); ie->setAttribute("t", t); ie->setAttribute("name", sp.name); ie->setAttribute("sub", sp.subtracks ? 1 : 0);
+        for (auto& z : sp.zones) { auto* ze = ie->createNewChildElement("Z"); ze->setAttribute("root", z.root);
+            for (auto& L : z.layers) { auto* le = ze->createNewChildElement("L"); le->setAttribute("lo", L.lo); le->setAttribute("hi", L.hi); le->setAttribute("rr", L.rr);
+                for (auto& r : L.regs) { auto* re = le->createNewChildElement("R"); re->setAttribute("path", r.path); re->setAttribute("root", r.root);
+                    re->setAttribute("st", r.st); re->setAttribute("en", r.en); re->setAttribute("ls", r.ls); re->setAttribute("le", r.le); re->setAttribute("loop", r.loop ? 1 : 0);
+                    re->setAttribute("xf", r.xf); re->setAttribute("lr", r.lorand); re->setAttribute("hr", r.hirand); } } }
+    }
     return x.toString(juce::XmlElement::TextFormat().singleLine());
 }
 
 void DigivertProcessor::applyStateString(const juce::String& str, bool includeUi) {
     auto x = juce::parseXML(str); if (!x || !x->hasTagName("DIGIVERT")) return;
     (void)includeUi;
-    if (auto* ps = x->getChildByName("PARAMS"))
+    if (auto* ps = x->getChildByName("PARAMS")) {
         for (int t = 0; t < NUM_TRACKS; ++t) {
             for (int p = 0; p < NUM_P; ++p) if (p != LEVEL) engine.base[t][p].store(Engine::defVal(t, p));
             for (auto& kv : juce::StringArray::fromTokens(ps->getStringAttribute("t" + juce::String(t)), ";", "")) {
-                const int p = paramIndex(kv.upToFirstOccurrenceOf("=", false, false)); if (p >= 0 && p != LEVEL) engine.base[t][p].store(kv.fromFirstOccurrenceOf("=", false, false).getFloatValue());
+                const int p = paramIndex(kv.upToFirstOccurrenceOf("=", false, false)); if (p >= 0 && p != LEVEL) engine.base[t][p].store(juce::jlimit(kParams[p].lo, kParams[p].hi, kv.fromFirstOccurrenceOf("=", false, false).getFloatValue()));
             }
         }
+        for (int t = 0; t < 8; ++t) for (int sb = 0; sb < NUM_SUB; ++sb) {
+            for (int p = 0; p < NUM_P; ++p) engine.subBase[t][sb][p].store(kParams[p].def);
+            for (auto& kv : juce::StringArray::fromTokens(ps->getStringAttribute("t" + juce::String(t) + "s" + juce::String(sb)), ";", "")) {
+                const int p = paramIndex(kv.upToFirstOccurrenceOf("=", false, false)); if (p >= 0) engine.subBase[t][sb][p].store(juce::jlimit(kParams[p].lo, kParams[p].hi, kv.fromFirstOccurrenceOf("=", false, false).getFloatValue()));
+            }
+        }
+    }
     if (auto* pt = x->getChildByName("PATTERN")) {
         const juce::SpinLock::ScopedLockType l(patLock);
-        uiPat.swing = (float)pt->getDoubleAttribute("swing", 50);
+        uiPat.swing = juce::jlimit(50.0f, 80.0f, (float)pt->getDoubleAttribute("swing", 50));
         int t = 0;
         for (auto* e : pt->getChildIterator()) { if (t >= NUM_TRACKS) break;
             uiPat.t[t].length = (uint16_t)juce::jlimit(1, MAX_STEPS, e->getIntAttribute("len", 16)); uiPat.t[t].speed = (uint8_t)juce::jlimit(0, 6, e->getIntAttribute("spd", 4));
-            decodeTrack(uiPat.t[t], e->getStringAttribute("steps")); ++t; }
+            decodeSteps(uiPat.t[t].steps, e->getStringAttribute("steps"));
+            if (t < 8) { for (int sb = 0; sb < NUM_SUB; ++sb) decodeSteps(uiPat.sub[t][sb], e->getStringAttribute("sub" + juce::String(sb)));
+                         decodeSlices(uiPat.slices[t], e->getStringAttribute("slices")); }
+            ++t; }
         patDirty = true;
     }
-    if (auto* sm = x->getChildByName("SAMPLES"))
-        for (int t = 0; t < 8; ++t) {
-            const auto path = sm->getStringAttribute("s" + juce::String(t));
-            { const juce::ScopedLock l(stateLock); if (path == samplePaths[t]) continue; }
-            if (path.startsWith("kit:") || path.isEmpty()) useKitSample(t);
-            else if (!loadSample(t, juce::File(path))) { const juce::ScopedLock l(stateLock); samplePaths[t] = path; sampleNames[t] = "MISSING: " + juce::File(path).getFileName(); }
-        }
+    // sample pool (version 1 projects stored one sample per track: they go to slot track+1, which SAMPLE points at by default)
+    juce::String want[POOL];
+    if (auto* pool = x->getChildByName("POOL")) for (int k = 1; k < POOL; ++k) want[k] = pool->getStringAttribute("p" + juce::String(k));
+    else if (auto* sm = x->getChildByName("SAMPLES")) for (int t = 0; t < 8; ++t) want[t + 1] = sm->getStringAttribute("s" + juce::String(t));
+    else for (int t = 0; t < 8; ++t) want[t + 1] = "kit:" + juce::String(t);
+    for (int k = 1; k < POOL; ++k) {
+        const auto& path = want[k];
+        { const juce::ScopedLock l(stateLock); if (path == poolPaths[k]) continue; }
+        if (path.isEmpty()) { const juce::ScopedLock l(stateLock); setPool(k, {}, nullptr, {}); }
+        else if (path.startsWith("kit:")) { const int w = path.substring(4).getIntValue(); const juce::ScopedLock l(stateLock); setPool(k, path, makeKitSample(juce::jlimit(0, 7, w), engine.sr), kKitNames[juce::jlimit(0, 7, w)]); }
+        else if (auto s = readSample(path)) { const juce::ScopedLock l(stateLock); setPool(k, path, s, juce::File(path).getFileNameWithoutExtension()); }
+        else { const juce::ScopedLock l(stateLock); setPool(k, path, nullptr, "MISSING: " + juce::File(path).getFileName()); }
+    }
+    // instruments
+    InstSpec specs[8];
+    for (auto* ie : x->getChildWithTagNameIterator("INST")) {
+        const int t = ie->getIntAttribute("t", -1); if (t < 0 || t >= 8) continue;
+        auto& sp = specs[t]; sp.name = ie->getStringAttribute("name"); sp.subtracks = ie->getIntAttribute("sub") != 0;
+        for (auto* ze : ie->getChildWithTagNameIterator("Z")) { ZoneSpec z; z.root = ze->getIntAttribute("root", 60);
+            for (auto* le : ze->getChildWithTagNameIterator("L")) { LayerSpec L; L.lo = le->getIntAttribute("lo", 0); L.hi = le->getIntAttribute("hi", 127); L.rr = juce::jlimit(0, 4, le->getIntAttribute("rr", 0));
+                for (auto* re : le->getChildWithTagNameIterator("R")) { RegSpec r; r.path = re->getStringAttribute("path"); r.root = re->getIntAttribute("root", 60);
+                    r.st = re->getDoubleAttribute("st", 0); r.en = re->getDoubleAttribute("en", -1); r.ls = re->getDoubleAttribute("ls", -1); r.le = re->getDoubleAttribute("le", -1);
+                    r.loop = re->getIntAttribute("loop") != 0; r.xf = (float)re->getDoubleAttribute("xf", 0); r.lorand = (float)re->getDoubleAttribute("lr", -1); r.hirand = (float)re->getDoubleAttribute("hr", -1);
+                    L.regs.push_back(r); }
+                z.layers.push_back(L); }
+            sp.zones.push_back(z); }
+    }
+    for (int t = 0; t < 8; ++t) {
+        bool same; { const juce::ScopedLock l(stateLock); same = specString(insts[t]) == specString(specs[t]); }
+        if (same) continue;
+        if (specs[t].empty()) { const juce::ScopedLock l(stateLock); engine.setInstrument(t, nullptr); insts[t] = InstSpec(); }
+        else { buildInstrument(t, specs[t]); const juce::ScopedLock l(stateLock); insts[t] = specs[t]; }
+    }
+}
+
+juce::String DigivertProcessor::specString(const InstSpec& sp) {
+    juce::String s; s << sp.name << '|' << (int)sp.subtracks;
+    for (auto& z : sp.zones) { s << "Z" << z.root; for (auto& L : z.layers) { s << "L" << L.lo << ',' << L.hi << ',' << L.rr;
+        for (auto& r : L.regs) s << "R" << r.path << ',' << r.root << ',' << r.st << ',' << r.en << ',' << r.ls << ',' << r.le << ',' << (int)r.loop << ',' << r.xf << ',' << r.lorand << ',' << r.hirand; } }
+    return s;
 }
 
 void DigivertProcessor::getStateInformation(juce::MemoryBlock& dest) {
@@ -207,8 +490,13 @@ juce::uint64 DigivertProcessor::stateHash() {
     juce::uint64 h = 1469598103934665603ull;
     auto mix = [&](const void* d, size_t n) { auto* b = (const unsigned char*)d; for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; } };
     for (int t = 0; t < NUM_TRACKS; ++t) for (int p = 0; p < NUM_P; ++p) { if (p == LEVEL) continue; const float v = engine.base[t][p].load(); mix(&v, sizeof v); }
-    { const juce::SpinLock::ScopedLockType l(patLock); mix(&uiPat, sizeof(Pattern)); }
-    { const juce::ScopedLock l(stateLock); for (auto& s : samplePaths) mix(s.toRawUTF8(), s.getNumBytesAsUTF8()); }
+    for (auto& tt : engine.subBase) for (auto& ss : tt) for (auto& a : ss) { const float v = a.load(); mix(&v, sizeof v); }
+    {   // the pattern is ~2 MB: hash it a word at a time
+        const juce::SpinLock::ScopedLockType l(patLock);
+        const auto* w = reinterpret_cast<const juce::uint64*>(&uiPat); const size_t nw = sizeof(Pattern) / 8;
+        for (size_t i = 0; i < nw; ++i) { h ^= w[i] + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2); } }
+    { const juce::ScopedLock l(stateLock); for (auto& s : poolPaths) mix(s.toRawUTF8(), s.getNumBytesAsUTF8());
+      for (auto& sp : insts) { const auto ss = specString(sp); mix(ss.toRawUTF8(), ss.getNumBytesAsUTF8()); } }
     return h;
 }
 
@@ -230,7 +518,7 @@ void DigivertProcessor::redo() { captureIfChanged(true); if (historyPos + 1 >= (
 
 void DigivertProcessor::timerCallback() {
     captureIfChanged(false);
-    { const juce::ScopedTryLock l(stateLock); if (l.isLocked() && graveyard.size() > 16) graveyard.erase(graveyard.begin(), graveyard.begin() + 8); }
+    { const juce::ScopedTryLock l(stateLock); if (l.isLocked()) engine.collectGarbage(); }
 }
 
 juce::AudioProcessorEditor* DigivertProcessor::createEditor() { return new DigivertEditor(*this); }

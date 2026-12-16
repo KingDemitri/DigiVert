@@ -28,14 +28,18 @@ inline SamplePtr makeKitSample(int which, double sr = 48000) {
         }
         s->L[(size_t)i] = x; s->R[(size_t)i] = x;
     }
+    analyseSample(*s);
     return s;
 }
 inline const char* kKitNames[8] = {"Kick", "Snare", "Closed hat", "Open hat", "Clap", "Tom", "Perc", "Chord"};
 
 // A simple starter groove so pressing play does something.
 inline void starterPattern(Pattern& p) {
-    p = Pattern();
-    for (int t = 0; t < NUM_TRACKS; ++t) p.t[t].length = 16;
+    // reset in place: a Pattern is ~2 MB, so never build a temporary one on the stack
+    for (auto& ts : p.t) { ts.length = 16; ts.speed = 4; for (auto& st : ts.steps) st = Step(); }
+    for (auto& tr : p.sub) for (auto& lane : tr) for (auto& st : lane) st = Step();
+    for (auto& ss : p.slices) ss = SliceSet();
+    p.swing = 50;
     for (int s = 0; s < 16; s += 4) p.t[0].steps[s].kind = 1;
     p.t[1].steps[4].kind = 1; p.t[1].steps[12].kind = 1;
     for (int s = 2; s < 16; s += 4) p.t[2].steps[s].kind = 1;

@@ -24,6 +24,8 @@ enum P : int {
     MATK, MDEC, MSUS, MREL, MRST, MDST, MDEP,
     // SETUP
     POLY, PMODE, REUSE, OCT, CHAIN, EMODE, LEVEL, VCURV,
+    // stage 2: machines (appended; ids are saved by name)
+    MACH, SLOT, BARS, SEG, SMOD, SLICE, SLEN, GRID, VIBR, VSPD, VFAD, ALGO, SYNC, STRC, SROUT, CHOKE,
     NUM_P
 };
 
@@ -118,13 +120,30 @@ inline const ParamDef kParams[NUM_P] = {
     {"emode","ENV",0,1,1,PG_SETUP,true,"Amp envelope type: AHD or ADSR."},
     {"level","LEVEL",0,127,100,PG_SETUP,false,"Track level (mixer fader)."},
     {"vcurv","VEL>VOL",0,4,2,PG_SETUP,true,"How velocity sets volume: off, log, linear, exponential, exp 2."},
+
+    {"mach","MACHINE",0,8,0,PG_SRC,true,"Source machine: how this track plays its sample (Single Player, Multi Player, Subtracks, Repitch, Werp, Stretch, Stretcher, Slice, Grid)."},
+    {"slot","SAMPLE",0,127,1,PG_SRC,true,"Which sample from the project's sample pool this track plays. Lock it on a step to play a different sample on that step (a sample lock). 0 = off."},
+    {"bars","BARS",0,13,4,PG_SRC,true,"How long the sample (start to end) lasts, in bars at the current tempo. The machine speeds it up or slows it down to fit."},
+    {"seg","SEG",0,127,64,PG_SRC,false,"Werp segment size: the sample is cut into segments of this size. Higher = bigger, fewer segments (smoother); lower = smaller, buzzier."},
+    {"smod","MODE",0,3,0,PG_SRC,true,"Werp segment mode: how each segment plays until the next one starts. FWD once, REV once, FWD LOOP or REV LOOP (loops fill any gap when the sample is slowed down)."},
+    {"slice","SLICE",0,64,1,PG_SRC,true,"Which slice plays. NOTE = the played note picks the slice: slice 1 is C1 (MIDI 24, FL calls it C2) and upwards, wrapping after the last slice."},
+    {"slen","S.LEN",1,64,1,PG_SRC,true,"How many slices play one after another, starting at SLICE. SLICE 2 with S.LEN 3 plays from the start of slice 2 to the end of slice 4."},
+    {"grid","GRID",2,64,16,PG_SRC,true,"Grid machine: how many equal slices the whole sample is cut into. Each cut is moved to the nearest zero crossing so it doesn't click."},
+    {"vibr","VIBR",0,127,0,PG_SRC,false,"Vibrato depth (up to one semitone either way)."},
+    {"vspd","SPD",0,127,64,PG_SRC,false,"Vibrato speed (about 0.5 to 12 per second)."},
+    {"vfad","FADE",-64,63,0,PG_SRC,false,"Vibrato fade: negative fades the vibrato in after the note starts, positive fades it out."},
+    {"algo","ALGO",0,2,1,PG_SRC,true,"Stretcher algorithm. RPTCH: changes speed and pitch together (no artefacts, TUNE ignored). BEAT: for drum loops, keeps hits sharp. TONAL: for notes and chords, keeps pitch smooth."},
+    {"sync","SYNC",0,256,16,PG_SRC,true,"Stretcher: fit start to end into this many sequencer steps at the current tempo (16 = one bar). OFF = stretch freely with STRC."},
+    {"strc","STRC",0,127,106,PG_SRC,false,"Stretcher speed. SYNC OFF: free speed from 1/32x to 2x. SYNC on: steps through x1/8, x1/4, x1/2, x1 and x2 of the synced length."},
+    {"srout","S.ROUT",0,3,0,PG_FX,true,"Subtrack routing into the track's insert effects: FX 1+2, FX 2 only, NO FX, or OFF (only what goes to the sends is heard)."},
+    {"choke","CHOKE",0,2,0,PG_SETUP,true,"Subtrack choke group A or B: playing one subtrack in a group cuts off the others in that group (like an open and closed hi-hat)."},
 };
 
 // UI pages: each subpage = 8 knobs A..H (-1 = empty)
 struct SubPage { const char* title; int knob[8]; };
 inline const SubPage kPages[][3] = {
     /*TRIG*/ {{"TRIG", {NOTE, VEL, LEN, PROB, PORT, PTIM, -1, -1}}, {nullptr,{}}, {nullptr,{}}},
-    /*SRC*/  {{"SRC 1", {TUNE, PLAY, XFAD, SLEV, STRT, LSTR, LEND, ENDP}}, {nullptr,{}}, {nullptr,{}}},
+    /*SRC*/  {{"SRC", {TUNE, PLAY, XFAD, SLOT, STRT, LSTR, LEND, ENDP}}, {"WAVE", {-1, -1, -1, -1, -1, -1, -1, -1}}, {nullptr,{}}},
     /*FLTR*/ {{"FLTR 1", {FATK, FDEC, FSUS, FREL, FREQ, RESO, FTYP, FENV}}, {"FLTR 2", {FDEL, KEYT, BASE, WDTH, -1, -1, -1, -1}}, {nullptr,{}}},
     /*AMP*/  {{"AMP", {AATK, AHLD, ADEC, ASUS, AREL, OVER, PAN, VOL}}, {nullptr,{}}, {nullptr,{}}},
     /*FX*/   {{"FX 1", {F1A, F1B, F1C, F1D, F1E, F1F, F1G, F1H}}, {"FX 2", {F2A, F2B, F2C, F2D, F2E, F2F, F2G, F2H}},
@@ -156,6 +175,53 @@ inline const char* kPModeNames[4] = {"POLY","POLY M.LFO","MONO","MONO LEG"};
 inline const char* kChainNames[6] = {"OD>BW>FLT","OD>FLT>BW","BW>OD>FLT","BW>FLT>OD","FLT>OD>BW","FLT>BW>OD"};
 inline const int kMult[12] = {1,2,4,8,16,32,64,128,256,512,1024,2048};
 inline const char* kVcurveNames[5] = {"OFF","LOG","LIN","EXP","EXP 2"};
+
+// ---- source machines (stage 2)
+enum Machine { M_SINGLE, M_MULTI, M_SUB, M_REPITCH, M_WERP, M_STRETCH, M_STRETCHER, M_SLICE, M_GRID, M_COUNT };
+inline const char* kMachNames[M_COUNT] = {"SINGLE PLAYER","MULTI PLAYER","SUBTRACKS","REPITCH","WERP","STRETCH","STRETCHER","SLICE","GRID"};
+inline const char* kMachHelp[M_COUNT] = {
+    "Single Player: plays one sample forward, reversed or looped, up to 8 voices.",
+    "Multi Player: plays a multisampled instrument (key zones, velocity layers, round robin). Load an SFZ file or a folder of samples named by note (for example Piano_C3.wav).",
+    "Subtracks: 8 samples on one track, each with its own sequencer lane and its own SRC, FILTER, AMP and MOD settings. SUPER is the lane for the shared effects.",
+    "Repitch (Digitakt): fits the sample into BARS by changing its speed, so the pitch follows the tempo. Good for drum loops.",
+    "Werp (Digitakt): cuts the sample into segments and plays them at normal speed, spaced out to fit BARS. Slowed down, the gaps or loops give a stuttering, gated stretch.",
+    "Stretch (Digitakt): time-stretches the sample to BARS with tiny overlapping grains, so TUNE and tempo are independent.",
+    "Stretcher (Tonverk): mono time-stretch with three algorithms (RPTCH, BEAT, TONAL), synced to steps or free.",
+    "Slice (Digitakt): plays slices you set yourself (WAVE page: make a grid, with optional transient detection, then drag the markers).",
+    "Grid (Digitakt): cuts the sample into GRID equal slices and plays the one SLICE picks (or the played note).",
+};
+inline const float kBars[14] = {1.0f/16, 1.0f/8, 0.25f, 0.5f, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32};
+inline const char* kBarsNames[14] = {"1/16","1/8","1/4","1/2","1","2","3","4","6","8","12","16","24","32"};
+inline const char* kSmodNames[4] = {"FWD","REV","FWD LOOP","REV LOOP"};
+inline const char* kAlgoNames[3] = {"RPTCH","BEAT","TONAL"};
+inline const char* kSroutNames[4] = {"FX 1+2","FX 2","NO FX","OFF"};
+inline const char* kChokeNames[3] = {"NONE","A","B"};
+inline const char* kRrNames[5] = {"FWD","PING-PONG","REV","RANDOM","RND NO REP"};
+constexpr int POOL = 128, NUM_SUB = 8, MAX_SLICES = 64;
+// subtrack notes over MIDI (Tonverk): C D E F G A B C from middle C
+inline const int kSubNotes[8] = {60, 62, 64, 65, 67, 69, 71, 72};
+// Parameters each subtrack keeps for itself (the rest are shared by the whole track = the supertrack)
+inline bool perSub(int p) {
+    if (p == SND1 || p == SND2 || p == SND3 || p == SROUT || p == CHOKE || p == EMODE) return true;
+    if (p == MACH || p == SLOT) return false;
+    const int pg = kParams[p].page;
+    return pg == PG_TRIG || pg == PG_SRC || pg == PG_FLTR || pg == PG_AMP || pg == PG_MOD;
+}
+// The 8 SRC-page knobs for each machine (-1 = empty)
+inline const int* srcKnobs(int m) {
+    static const int k[M_COUNT][8] = {
+        /*SINGLE*/   {TUNE, PLAY, XFAD, SLOT, STRT, LSTR, LEND, ENDP},
+        /*MULTI*/    {TUNE, -1, -1, SLEV, VIBR, VSPD, VFAD, -1},
+        /*SUB*/      {TUNE, PLAY, XFAD, SLEV, STRT, LSTR, LEND, ENDP},
+        /*REPITCH*/  {-1, PLAY, -1, SLOT, STRT, ENDP, BARS, SLEV},
+        /*WERP*/     {TUNE, PLAY, -1, SLOT, SEG, SMOD, BARS, SLEV},
+        /*STRETCH*/  {TUNE, PLAY, -1, SLOT, STRT, ENDP, BARS, SLEV},
+        /*STRETCHER*/{TUNE, PLAY, ALGO, SLOT, STRT, ENDP, SYNC, STRC},
+        /*SLICE*/    {TUNE, PLAY, XFAD, SLOT, SLICE, SLEN, -1, SLEV},
+        /*GRID*/     {TUNE, PLAY, XFAD, SLOT, SLICE, SLEN, GRID, SLEV},
+    };
+    return k[m < 0 || m >= M_COUNT ? 0 : m];
+}
 
 // Track kinds
 enum TrackKind { TK_AUDIO, TK_BUS, TK_SEND, TK_MIX };

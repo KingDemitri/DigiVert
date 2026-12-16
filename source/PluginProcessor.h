@@ -1,6 +1,7 @@
 #pragma once
 #include <JuceHeader.h>
 #include "Engine.h"
+#include <map>
 
 class DigivertProcessor : public juce::AudioProcessor, private juce::Timer {
 public:
@@ -32,9 +33,28 @@ public:
     void patternChanged() { const juce::SpinLock::ScopedLockType l(patLock); patDirty = true; }
     float getParam(int t, int p) const { return engine.base[t][p].load(); }
     void setParam(int t, int p, float v) { engine.base[t][p].store(juce::jlimit(dv::kParams[p].lo, dv::kParams[p].hi, v)); }
-    bool loadSample(int track, const juce::File& f);
+    // ---- sample pool (stage 2): every track picks a pool slot with its SAMPLE knob; steps can lock another slot
+    int loadSample(int track, const juce::File& f, int lockStep = -1);   // into a free pool slot; returns the slot (0 = failed)
     void useKitSample(int track);
-    juce::String sampleName(int t) const { const juce::ScopedLock l(stateLock); return sampleNames[t]; }
+    juce::String sampleName(int t) const;                                 // what the track shows (slot or instrument name)
+    juce::String slotName(int slot) const { const juce::ScopedLock l(stateLock); return slot > 0 && slot < dv::POOL ? poolNames[slot] : juce::String(); }
+    dv::SamplePtr slotSample(int slot) const { const juce::ScopedLock l(stateLock); return slot > 0 && slot < dv::POOL ? engine.poolOwn[slot] : nullptr; }
+    // ---- instruments (Multi Player / Subtracks)
+    struct RegSpec { juce::String path; int root = 60; double st = 0, en = -1, ls = -1, le = -1; bool loop = false; float xf = 0; float lorand = -1, hirand = -1; };
+    struct LayerSpec { int lo = 0, hi = 127, rr = 0; std::vector<RegSpec> regs; };
+    struct ZoneSpec { int root = 60; std::vector<LayerSpec> layers; };
+    struct InstSpec { juce::String name; bool subtracks = false; std::vector<ZoneSpec> zones; bool empty() const { return zones.empty(); } };
+    bool loadInstrument(int track, const juce::File& f);                  // .sfz, a folder, or one audio file
+    bool setSubtrackSample(int track, int sub, const juce::File& f);
+    void setRoundRobin(int track, int mode);                              // every layer of the instrument
+    InstSpec instSpec(int t) const { const juce::ScopedLock l(stateLock); return insts[t]; }
+    dv::InstPtr instrument(int t) const { const juce::ScopedLock l(stateLock); return engine.instOwn[t]; }
+    static bool parseSfz(const juce::File& f, InstSpec& out, juce::String& err);
+    static int noteFromName(const juce::String& fileName);
+    static juce::String specString(const InstSpec&);                // "Piano_C#3" -> 49 (C4 = 60), -1 if none
+    // ---- subtracks
+    float getSubParam(int t, int s, int p) const { return engine.subBase[t][s][p].load(); }
+    void setSubParam(int t, int s, int p, float v) { engine.subBase[t][s][p].store(juce::jlimit(dv::kParams[p].lo, dv::kParams[p].hi, v)); }
     std::atomic<int> playStep[dv::NUM_TRACKS];       // for the UI playhead (-1 = stopped)
     float uiScale = 1.0f;
 
@@ -57,8 +77,13 @@ private:
 
     juce::SpinLock patLock; bool patDirty = true;
     mutable juce::CriticalSection stateLock;
-    juce::String sampleNames[8], samplePaths[8];
-    std::vector<dv::SamplePtr> graveyard;
+    juce::String poolNames[dv::POOL], poolPaths[dv::POOL];
+    InstSpec insts[8];
+    std::map<juce::String, std::weak_ptr<const dv::Sample>> sampleCache;   // undo / reload without hitting the disk again
+    dv::SamplePtr readSample(const juce::String& path, juce::StringPairArray* meta = nullptr);
+    void setPool(int slot, const juce::String& path, dv::SamplePtr s, const juce::String& name);
+    int freeSlot() const;
+    bool buildInstrument(int t, const InstSpec& spec);
     juce::AudioFormatManager formats;
     std::vector<dv::Engine::MidiEv> midiScratch;
     std::shared_ptr<bool> alive = std::make_shared<bool>(true);

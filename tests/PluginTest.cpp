@@ -2,6 +2,7 @@
 #include "../source/PluginProcessor.h"
 #include "../source/PluginEditor.h"
 #include <cstdio>
+#include <thread>
 #if JUCE_LINUX
  #include <dlfcn.h>
 static void createWindowManagerAtoms() {
@@ -34,6 +35,35 @@ static double render(DigivertProcessor& p, Head& h, double secs, int block, Midi
             if (!(std::fabs(x) < 100) && finite) *finite = false; peak = std::max(peak, (double)std::fabs(x)); }
     }
     return peak;
+}
+
+
+static File writeSine(const File& dir, const String& name, double freq, double secs = 1.0, double sr = 48000) {
+    auto f = dir.getChildFile(name); f.deleteFile();
+    AudioBuffer<float> b(1, (int)(sr * secs)); for (int i = 0; i < b.getNumSamples(); ++i) b.setSample(0, i, (float)(0.5 * std::sin(2 * MathConstants<double>::pi * freq * i / sr)));
+    std::unique_ptr<OutputStream> os = f.createOutputStream();
+    if (auto w = WavAudioFormat().createWriterFor(os, AudioFormatWriterOptions{}.withSampleRate(sr).withNumChannels(1).withBitsPerSample(24))) w->writeFromAudioSampleBuffer(b, 0, b.getNumSamples());
+    return f;
+}
+static double peakFreq(const AudioBuffer<float>& b, double sr, int a, int n) {
+    double bestF = 0, bestP = -1;
+    for (double f = 60; f < 2000; f += 1) { double re = 0, im = 0; const double w = 2 * MathConstants<double>::pi * f / sr;
+        for (int i = a; i < a + n && i < b.getNumSamples(); i += 2) { const double x = b.getSample(0, i); re += x * std::cos(w * i); im += x * std::sin(w * i); }
+        if (re * re + im * im > bestP) { bestP = re * re + im * im; bestF = f; } }
+    return bestF;
+}
+static AudioBuffer<float> capture(DigivertProcessor& p, Head& h, double secs, MidiBuffer* first) {
+    const int block = 512; AudioBuffer<float> all(1, (int)(secs * 48000)); AudioBuffer<float> buf(p.getTotalNumOutputChannels(), block); int pos = 0;
+    while (pos + block <= all.getNumSamples()) { MidiBuffer m; if (first && pos == 0) m = *first; buf.clear(); p.processBlock(buf, m); h.ppq += block * h.bpm / 60.0 / 48000;
+        all.copyFrom(0, pos, buf, 0, 0, block); pos += block; }
+    return all;
+}
+// real mouse events through the window's peer, like a user
+static void mouse(Component& top, Point<float> pos, ModifierKeys mods) {
+    if (auto* peer = top.getPeer()) peer->handleMouseEvent(MouseInputSource::InputSourceType::mouse, pos, mods, MouseInputSource::defaultPressure, 0.0f, Time::getMillisecondCounter());
+}
+static void click(Component& top, Point<float> pos, bool right = false) {
+    mouse(top, pos, {}); mouse(top, pos, right ? ModifierKeys::rightButtonModifier : ModifierKeys::leftButtonModifier); mouse(top, pos, {});
 }
 
 int main(int argc, char** argv) {
@@ -88,6 +118,127 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 20; ++i) { auto x = std::make_unique<DigivertProcessor>(); x->prepareToPlay(i % 2 ? 44100 : 96000, 64 + i * 32); x->setStateInformation(mb.getData(), (int)mb.getSize()); }
         MessageManager::getInstance()->runDispatchLoopUntil(300);
         CHECK(true, "instant-destroy survived");
+    }
+
+    // ================= stage 2 =================
+    {
+        CHECK(DigivertProcessor::noteFromName("Piano_C3") == 48 && DigivertProcessor::noteFromName("Pad A#2") == 46 && DigivertProcessor::noteFromName("Bass_Db1") == 25
+              && DigivertProcessor::noteFromName("kick 36") == 36 && DigivertProcessor::noteFromName("snare") == -1 && DigivertProcessor::noteFromName("Str_C-1") == 0, "note names in file names (C4 = 60)");
+        const File dir = File::getSpecialLocation(File::tempDirectory).getChildFile("digivert_test"); dir.deleteRecursively(); dir.createDirectory();
+        // a folder multisample: C3 and C5, with two C3 files = round robin
+        const File multi = dir.getChildFile("multi"); multi.createDirectory();
+        writeSine(multi, "Keys_C3.wav", 130.81); writeSine(multi, "Keys_C3 rr2.wav", 130.81); writeSine(multi, "Keys_C5.wav", 523.25);
+        // an SFZ with comments, a group, velocity layers, a key name and a file name with a space
+        writeSine(dir, "soft tone.wav", 220.0); writeSine(dir, "loud.wav", 440.0); writeSine(dir, "hi.wav", 880.0);
+        dir.getChildFile("test.sfz").replaceWithText("// test instrument\n<control> default_path=./\n<group> pitch_keycenter=57 /* A3 */\n"
+            "<region> sample=soft tone.wav lovel=0 hivel=63\n<region> sample=loud.wav lovel=64 hivel=127\n<group>\n<region> sample=hi.wav key=a5\n");
+        Head h2; auto p = std::make_unique<DigivertProcessor>(); p->setPlayHead(&h2); p->prepareToPlay(48000, 512); h2.playing = false;
+        DigivertProcessor::InstSpec spec; String err;
+        CHECK(DigivertProcessor::parseSfz(dir.getChildFile("test.sfz"), spec, err) && spec.zones.size() == 2 && spec.zones[0].layers.size() == 2 && spec.zones[1].root == 81, "SFZ subset: groups, velocity layers, key names, spaces in names");
+        // Multi Player from the SFZ over MIDI: soft note -> 220 Hz root A3, loud -> 440 Hz sample rooted A4 played at A3 = 220 Hz
+        p->setParam(1, dv::MACH, dv::M_MULTI); CHECK(p->loadInstrument(1, dir.getChildFile("test.sfz")), "load SFZ instrument");
+        { MidiBuffer m; m.addEvent(MidiMessage::noteOn(2, 57, (uint8)40), 0); auto b = capture(*p, h2, 0.5, &m); const double f = peakFreq(b, 48000, 2000, 12000);
+          std::printf("  sfz soft A3: %.0f Hz\n", f); CHECK(std::fabs(f - 220) < 4, "multi player: soft velocity layer at the root"); }
+        { MidiBuffer m; m.addEvent(MidiMessage::allNotesOff(2), 0); m.addEvent(MidiMessage::noteOn(2, 57, (uint8)120), 1); auto b = capture(*p, h2, 0.5, &m); const double f = peakFreq(b, 48000, 2000, 12000);
+          std::printf("  sfz loud A3: %.0f Hz\n", f); CHECK(std::fabs(f - 440) < 6, "multi player: loud velocity layer plays its own sample"); }
+        // the folder instrument
+        p->setParam(2, dv::MACH, dv::M_MULTI); CHECK(p->loadInstrument(2, multi), "load a note-named folder as an instrument");
+        CHECK(p->instSpec(2).zones.size() == 2 && p->instSpec(2).zones[0].layers[0].regs.size() == 2, "same note twice becomes round robin");
+        // Subtracks from a folder of 8, MIDI note D4 (62) on channel 4 plays subtrack 2
+        const File subs = dir.getChildFile("subs"); subs.createDirectory();
+        for (int i = 0; i < 9; ++i) writeSine(subs, String(i + 1).paddedLeft('0', 2) + ".wav", 200.0 + 100 * i, 0.5);
+        p->setParam(3, dv::MACH, dv::M_SUB); CHECK(p->loadInstrument(3, subs) && p->instSpec(3).zones.size() == 8, "a folder fills subtracks 1-8");
+        { MidiBuffer m; m.addEvent(MidiMessage::allNotesOff(1), 0); m.addEvent(MidiMessage::noteOn(4, 62, (uint8)110), 1); auto b = capture(*p, h2, 0.4, &m); const double f = peakFreq(b, 48000, 2000, 10000);
+          std::printf("  subtrack 2: %.0f Hz\n", f); CHECK(std::fabs(f - 300) < 5, "MIDI note D4 plays subtrack 2"); }
+        CHECK(p->setSubtrackSample(3, 7, subs.getChildFile("09.wav")) && p->instSpec(3).zones[7].layers[0].regs[0].path.endsWith("09.wav"), "replace one subtrack's sample");
+        // sample pool: load a file onto track 5 and lock another on a step
+        const int slot = p->loadSample(4, multi.getChildFile("Keys_C5.wav")); CHECK(slot >= 9 && (int)p->getParam(4, dv::SLOT) == slot, "a loaded sample goes into a free pool slot");
+        const int slot2 = p->loadSample(4, dir.getChildFile("hi.wav"), 6); CHECK(slot2 > slot && p->uiPat.t[4].steps[6].findLock(dv::SLOT) != nullptr && (int)p->getParam(4, dv::SLOT) == slot, "loading with a step selected makes a sample lock");
+        CHECK(p->loadSample(5, multi.getChildFile("Keys_C5.wav")) == slot, "the same file reuses its pool slot");
+        // everything round-trips: machines, sub params, lanes, slices, pool, instruments
+        p->setSubParam(3, 2, dv::TUNE, 5); p->setSubParam(3, 2, dv::CHOKE, 2); p->setSubParam(3, 4, dv::SROUT, 3);
+        p->uiPat.sub[3][1][4].kind = 1; p->uiPat.sub[3][1][4].setLock(dv::FREQ, 33); p->uiPat.slices[0].n = 2; p->uiPat.slices[0].st[1] = 0.5f; p->uiPat.slices[0].en[0] = 0.5f; p->uiPat.slices[0].en[1] = 1.0f; p->uiPat.slices[0].lp[1] = 0.6f;
+        p->setParam(0, dv::MACH, dv::M_SLICE); p->setParam(6, dv::MACH, dv::M_STRETCHER); p->setParam(6, dv::ALGO, 2); p->setRoundRobin(2, 4); p->patternChanged();
+        MemoryBlock mb; p->getStateInformation(mb);
+        auto q = std::make_unique<DigivertProcessor>(); q->prepareToPlay(48000, 512); q->setStateInformation(mb.getData(), (int)mb.getSize());
+        bool same = std::memcmp(&p->uiPat, &q->uiPat, sizeof(dv::Pattern)) == 0; CHECK(same, "pattern with subtrack lanes and slices round-trips");
+        bool sp = true; for (int s2 = 0; s2 < 8; ++s2) for (int k = 0; k < dv::NUM_P; ++k) if (std::fabs(p->getSubParam(3, s2, k) - q->getSubParam(3, s2, k)) > 1e-4f) sp = false;
+        CHECK(sp, "subtrack settings round-trip");
+        CHECK(q->slotName(slot) == "Keys_C5" && q->slotName(slot2) == "hi" && q->slotSample(slot) != nullptr, "sample pool round-trips");
+        CHECK(DigivertProcessor::specString(q->instSpec(3)) == DigivertProcessor::specString(p->instSpec(3)) && q->instrument(3) != nullptr && q->instSpec(2).zones[0].layers[0].rr == 4, "instruments round-trip");
+        CHECK((int)q->getParam(6, dv::MACH) == dv::M_STRETCHER && (int)q->getParam(6, dv::ALGO) == 2, "machine choices round-trip");
+        // a stage 1 project (one sample per track, no pool) still loads: its sample lands in slot track+1
+        {   const String path = multi.getChildFile("Keys_C3.wav").getFullPathName();
+            juce::ValueTree root("DIGIVERT_STATE"); root.setProperty("engine", "<DIGIVERT version=\"1\"><PARAMS t0=\"tune=3;\"/><SAMPLES s0=\"" + path + "\" s1=\"kit:1\"/></DIGIVERT>", nullptr);
+            MemoryBlock old; MemoryOutputStream mo(old, false); root.writeToStream(mo); mo.flush();
+            auto r = std::make_unique<DigivertProcessor>(); r->prepareToPlay(48000, 512); r->setStateInformation(old.getData(), (int)old.getSize());
+            CHECK(r->slotName(1) == "Keys_C3" && (int)r->getParam(0, dv::SLOT) == 1 && std::fabs(r->getParam(0, dv::TUNE) - 3) < 1e-4f && r->slotName(2) == "Snare", "stage 1 projects load into the pool"); }
+        // undo a machine change and an instrument load
+        for (int i = 0; i < 4; ++i) MessageManager::getInstance()->runDispatchLoopUntil(120);
+        p->setParam(7, dv::MACH, dv::M_GRID); p->noteUserActivity(); MessageManager::getInstance()->runDispatchLoopUntil(400);
+        p->undo(); CHECK((int)p->getParam(7, dv::MACH) == dv::M_SINGLE, "undo a machine change");
+        p->redo(); CHECK((int)p->getParam(7, dv::MACH) == dv::M_GRID, "redo a machine change");
+
+        // ---- editor: WAVE page, slices, subtracks; screenshots; real clicks land
+        p->uiScale = 1.0f; std::unique_ptr<AudioProcessorEditor> edp(p->createEditor()); auto* ed = dynamic_cast<DigivertEditor*>(edp.get());
+        edp->addToDesktop(0); edp->setVisible(true); MessageManager::getInstance()->runDispatchLoopUntil(200);
+        auto shot = [&](const char* name) { MessageManager::getInstance()->runDispatchLoopUntil(80); auto img = edp->createComponentSnapshot(edp->getLocalBounds());
+            if (auto os = outDir.getChildFile(name).createOutputStream()) { os->setPosition(0); os->truncate(); PNGImageFormat().writeImageToStream(img, *os); } };
+        p->loadSample(0, dir.getChildFile("loud.wav"));
+        ed->selectTrackPublic(0); ed->setPage(1, 1); shot("wave_slice.png");
+        ed->selectTrackPublic(0); ed->setPage(1, 0); shot("src_slice.png");
+        ed->selectTrackPublic(3); ed->setPage(2, 0); ed->setSubSel(2); shot("subtracks_filter.png");
+        ed->setPage(4, 2); shot("subtracks_routing.png");
+        ed->selectTrackPublic(1); ed->setPage(1, 1); shot("wave_multi.png");
+        // clicks: page tab, machine menu, subtrack buttons, slice grid button, double-click split
+        auto toEd = [&](Point<int> c) { return edp->getLocalPoint(nullptr, edp->localPointToGlobal(c.toFloat())); };
+        (void)toEd;
+        ed->selectTrackPublic(3); ed->setPage(1, 0);
+        const int before = ed->laneSteps() == p->uiPat.sub[3][0] ? 0 : -1;
+        click(*edp, ed->subBtnRect(5).getCentre().toFloat()); MessageManager::getInstance()->runDispatchLoopUntil(50);
+        CHECK(before == 0 && ed->laneSteps() == p->uiPat.sub[3][4], "a click on subtrack button 5 switches the lane");
+        click(*edp, ed->subBtnRect(0).getCentre().toFloat()); MessageManager::getInstance()->runDispatchLoopUntil(50);
+        CHECK(ed->laneSteps() == p->uiPat.t[3].steps, "a click on SUPER shows the supertrack lane");
+        // step click in a subtrack lane adds a trig there, not on the main lane
+        click(*edp, ed->subBtnRect(2).getCentre().toFloat()); click(*edp, Point<float>(230 + 3 * 60 + 28, 640 + 32)); MessageManager::getInstance()->runDispatchLoopUntil(50);
+        CHECK(p->uiPat.sub[3][1][3].kind == 1 && p->uiPat.t[3].steps[3].kind == 0, "a step click writes into the selected subtrack's lane");
+        // machine menu opens on click
+        const int before2 = Desktop::getInstance().getNumComponents();
+        click(*edp, Point<float>(860 + 165, 108 + 15)); MessageManager::getInstance()->runDispatchLoopUntil(200);
+        CHECK(Desktop::getInstance().getNumComponents() > before2, "clicking MACHINE opens the machine menu");
+        PopupMenu::dismissAllActiveMenus(); MessageManager::getInstance()->runDispatchLoopUntil(100);
+        // slice grid and a double-click split on the WAVE page
+        ed->selectTrackPublic(0); ed->setPage(1, 1); p->uiPat.slices[0].n = 0;
+        click(*edp, Point<float>(538 + 85, 352 + 18)); MessageManager::getInstance()->runDispatchLoopUntil(50);
+        CHECK(p->uiPat.slices[0].n == 16, "MAKE SLICE GRID makes 16 slices");
+        { const Point<float> pt(230 + 8 + 944 * 0.53f, 200); mouse(*edp, pt, {}); mouse(*edp, pt, ModifierKeys::leftButtonModifier); mouse(*edp, pt, {}); mouse(*edp, pt, ModifierKeys::leftButtonModifier); mouse(*edp, pt, {}); }
+        MessageManager::getInstance()->runDispatchLoopUntil(50);
+        CHECK(p->uiPat.slices[0].n == 17, "double-click splits a slice");
+        { const float x0 = 230 + 8 + 944 * p->uiPat.slices[0].st[4]; const float old = p->uiPat.slices[0].st[4];
+          mouse(*edp, {x0, 200}, {}); mouse(*edp, {x0, 200}, ModifierKeys::leftButtonModifier); mouse(*edp, {x0 + 20, 200}, ModifierKeys::leftButtonModifier); mouse(*edp, {x0 + 20, 200}, {});
+          CHECK(p->uiPat.slices[0].st[4] > old + 0.01f && std::fabs(p->uiPat.slices[0].en[3] - p->uiPat.slices[0].st[4]) < 1e-6f, "dragging a slice marker moves it and the previous slice's end"); }
+        shot("wave_slice_edit.png");
+        // click storm with the audio thread running: every page, every machine, random clicks, drags and right-clicks
+        {   std::atomic<bool> run{true}; Head h3; h3.playing = true;
+            std::thread audio([&] { AudioBuffer<float> b(p->getTotalNumOutputChannels(), 256); while (run) { MidiBuffer m; p->processBlock(b, m); h3.ppq += 0.01; std::this_thread::sleep_for(std::chrono::milliseconds(1)); } });
+            p->setPlayHead(&h3); Random r(42); int clicks = 0;
+            for (int t = 0; t < 8; ++t) { p->setParam(t, dv::MACH, (float)(t + 1 < dv::M_COUNT ? t + 1 : 0)); }
+            for (int t = 0; t < 16; ++t) for (int pg = 0; pg < 7; ++pg) for (int sb = 0; sb < 3; ++sb) {
+                ed->selectTrackPublic(t); ed->setPage(pg, sb);
+                for (int k = 0; k < 6; ++k) { const Point<float> pt((float)r.nextInt(DigivertEditor::W), (float)r.nextInt(DigivertEditor::H));
+                    if (pt.y < 60 && pt.x > 1000) continue;                // skip undo/redo/help (tested elsewhere)
+                    if (Rectangle<float>(12, 690, 200, 34).contains(pt)) continue;   // LOAD (opens an OS file dialog)
+                    if (Rectangle<float>(230, 352, 200, 36).contains(pt) && pg == 1 && sb == 1) continue; // LOAD INSTRUMENT
+                    const int kind = r.nextInt(3);
+                    if (kind == 0) click(*edp, pt); else if (kind == 1) click(*edp, pt, true);
+                    else { mouse(*edp, pt, {}); mouse(*edp, pt, ModifierKeys::leftButtonModifier); mouse(*edp, pt.translated(0, -30), ModifierKeys::leftButtonModifier); mouse(*edp, pt.translated(0, -30), {}); }
+                    ++clicks; PopupMenu::dismissAllActiveMenus(); }
+                MessageManager::getInstance()->runDispatchLoopUntil(2);
+            }
+            run = false; audio.join(); p->setPlayHead(&h2);
+            std::printf("  click storm: %d clicks\n", clicks); CHECK(clicks > 1000, "click storm across every page with audio running survived"); }
+        edp.reset();
+        dir.deleteRecursively();
     }
     // every parameter has help text
     int missing = 0; for (int k = 0; k < dv::NUM_P; ++k) if ((k < dv::F1A || k > dv::F2H) && String(dv::kParams[k].help).isEmpty()) { std::printf("  no help: %s\n", dv::kParams[k].id); ++missing; }

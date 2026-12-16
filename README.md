@@ -3,7 +3,15 @@
 One plugin that works like a Digitakt II and a Tonverk together (own name and look; no Elektron samples, firmware or artwork).
 Feature map: https://claude.ai/artifact/RaDm9hCppWD5Z9fUdm2e2S
 
-## Stage 1 (this build)
+## Stage 2 (this build): sample machines
+- Machine per audio track (SRC page > MACHINE): Single Player, Multi Player, Subtracks, Repitch, Werp, Stretch, Stretcher (RPTCH/BEAT/TONAL), Slice, Grid.
+- Project sample pool (127 slots). SAMPLE picks the slot; lock it on a step for sample locks. LOAD SAMPLE with a step selected makes a sample lock.
+- Multi Player: SFZ subset as Tonverk reads it (nearest root zone, velocity layers, round robin FWD/PING-PONG/REV/RANDOM/RANDOM NO REPEAT, lorand/hirand, loops incl. WAV smpl loops), or a folder of note-named files (C4 = MIDI 60). Vibrato depth/speed/fade.
+- Subtracks: 8 samples on one track, each with its own lane and SRC/FLTR/AMP/MOD/send settings, routing FX 1+2 / FX 2 / NO FX / OFF, choke groups A/B. SUPER lane for the shared FX. MIDI notes 60 62 64 65 67 69 71 72.
+- Slice: slice editor on SRC > WAVE (grid with optional transient detection, drag markers, double-click split, right-click remove, Alt-drag loop point), linear/random slice locks. Grid: 2-64 equal slices on zero crossings. SLICE = NOTE plays slices from C1 (MIDI 24).
+- Repitch/Werp/Stretch fit start-end into BARS. Stretcher fits into SYNC steps or runs free 1/32x-2x; BEAT restarts grains on transients, TONAL aligns grains (WSOLA).
+
+## Stage 1
 - 16 tracks: 1–8 audio, 9–12 buses, 13–15 send FX (chorus, delay, reverb by default), 16 mix.
 - Audio tracks: 1–8 voices (1 = Digitakt-style, 8 = Tonverk-style), Single Player / Oneshot sample playback (fwd, rev, loops with crossfade),
   overdrive + base-width filter + multimode filter in any order, AHD/ADSR amp envelope, filter envelope, 2 voice LFOs, mod envelope,
@@ -22,7 +30,7 @@ Feature map: https://claude.ai/artifact/RaDm9hCppWD5Z9fUdm2e2S
 - Separate outputs: in FL's plugin wrapper, enable the extra outputs and pick a mixer insert for each OUT; then set a track's ROUT to that OUT.
 
 ## Next stages
-2 sample machines (Repitch, Werp, Stretch, Stretcher, Slice, Grid, Multi Player, Subtracks) · 3 Grainer, Wavefinder, Waveswarmer ·
+3 Grainer, Wavefinder, Waveswarmer ·
 4 full FX library + Digitakt send cascade + master section · 5 patterns/song mode, arpeggiator, chord mode, Euclidean, Auto Sampler, presets.
 
 ## Build

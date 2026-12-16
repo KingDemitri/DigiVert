@@ -7,6 +7,8 @@ static const char* kPageNames[7] = {"TRIG","SRC","FLTR","AMP","FX","MOD","SETUP"
 static const char* kStepHelp = "Steps: click to add or remove a note trig. Ctrl/Cmd-click adds a lock trig (changes sound settings without playing a note). "
     "Right-click a step to select it: the knobs then set LOCKS for just that step (shown in yellow). Right-click it again to deselect.";
 
+static int sliceAt(const SliceSet& ss, float f) { for (int i = 0; i < ss.n; ++i) if (f >= ss.st[i] && f < ss.en[i]) return i; return -1; }
+
 // ---------------- Knob ----------------
 void Knob::paint(juce::Graphics& g) {
     auto r = getLocalBounds().toFloat().reduced(4);
@@ -66,6 +68,30 @@ DigivertEditor::DigivertEditor(DigivertProcessor& p) : AudioProcessorEditor(p), 
     for (auto& k : knobs) content.addAndMakeVisible(k);
     for (auto& k : stepKnobs) content.addChildComponent(k);
     content.addAndMakeVisible(swing);
+    for (auto* b : {&machBtn, &cntDown, &cntUp, &transBtn, &gridBtn, &linBtn, &rndBtn, &instBtn, &rrBtn}) content.addChildComponent(b);
+    for (int i = 0; i < 9; ++i) { subBtns[i].setButtonText(i == 0 ? juce::String("SUPER") : juce::String(i)); subBtns[i].setClickingTogglesState(false); content.addChildComponent(subBtns[i]);
+        subBtns[i].onClick = [this, i] { setSubSel(i - 1); };
+        subBtns[i].setTooltip(i == 0 ? "SUPER track: the lane and settings shared by all 8 subtracks (insert FX, track routing and level). Its trigs only change settings; they don't play."
+                                     : "Subtrack " + juce::String(i) + ": click to edit its own sequencer lane and its SRC, FILTER, AMP, MOD and send settings. Drop an audio file here to load its sample. MIDI note "
+                                       + juce::MidiMessage::getMidiNoteName(kSubNotes[i - 1], true, true, 4) + " plays it."); }
+    machBtn.onClick = [this] { showMachineMenu(); };
+    cntDown.onClick = [this] { sliceCount = std::max(2, sliceCount - (juce::ModifierKeys::currentModifiers.isShiftDown() ? 1 : sliceCount > 16 ? 8 : sliceCount > 4 ? 4 : 1)); content.repaint(); };
+    cntUp.onClick = [this] { sliceCount = std::min(MAX_SLICES, sliceCount + (juce::ModifierKeys::currentModifiers.isShiftDown() ? 1 : sliceCount >= 16 ? 8 : sliceCount >= 4 ? 4 : 1)); content.repaint(); };
+    transBtn.setClickingTogglesState(true); transBtn.onClick = [this] { transients = transBtn.getToggleState(); };
+    gridBtn.onClick = [this] { makeSliceGrid(); };
+    linBtn.onClick = [this] { sliceLocks(false); };
+    rndBtn.onClick = [this] { sliceLocks(true); };
+    instBtn.onClick = [this] { loadInstrumentDialog(); };
+    rrBtn.onClick = [this] { rrMenu(); };
+    machBtn.setTooltip("Pick this track's source machine. Each machine plays samples in its own way; its knobs are on the SRC page and its waveform on SRC > WAVE.");
+    cntDown.setTooltip("Fewer slices for MAKE SLICE GRID (Shift = one at a time)."); cntUp.setTooltip("More slices for MAKE SLICE GRID, up to 64 (Shift = one at a time).");
+    transBtn.setTooltip("Transient detection: MAKE SLICE GRID puts the slices on the hits it finds (up to the slice count) instead of spacing them equally.");
+    gridBtn.setTooltip("Replace this track's slices with a new grid over the whole sample. Then drag the markers to adjust them.");
+    linBtn.setTooltip("Give the note trigs on this track slices in order: the first trig plays slice 1, the next slice 2, and so on (it locks SLICE on each trig).");
+    rndBtn.setTooltip("Give each note trig on this track a random slice (locks SLICE on each trig). Press again for a new random order.");
+    instBtn.setTooltip("Multi Player: load an SFZ file, or a folder of samples named by note (Piano_C3.wav; C4 = middle C, which FL calls C5). The same note twice becomes round robin.\n"
+                       "Subtracks: load an SFZ or a folder; the first 8 samples become subtracks 1-8.");
+    rrBtn.setTooltip("Round robin: when a velocity layer holds several samples, which one plays next: forward, ping-pong, reverse, random, or random without repeating.");
     help.setClickingTogglesState(true); fillBtn.setClickingTogglesState(true);
     help.onClick = [this] { toggleHelp(); };
     undoBtn.onClick = [this] { proc.undo(); refreshKnobs(); content.repaint(); };
@@ -79,8 +105,8 @@ DigivertEditor::DigivertEditor(DigivertProcessor& p) : AudioProcessorEditor(p), 
         for (int s = old; s < ts.length; ++s) ts.steps[s] = ts.steps[s % old];           // page autocopy
         proc.patternChanged(); content.repaint(); };
     spdBtn.onClick = [this] { auto& ts = proc.uiPat.t[track]; ts.speed = (uint8_t)((ts.speed + 1) % 7); proc.patternChanged(); content.repaint(); };
-    clearLocks.onClick = [this] { if (stepSel >= 0) { auto& st = proc.uiPat.t[track].steps[stepSel]; st.nLocks = 0; proc.patternChanged(); refreshKnobs(); content.repaint(); } };
-    kindBtn.onClick = [this] { if (stepSel >= 0) { auto& st = proc.uiPat.t[track].steps[stepSel]; st.kind = st.kind == 1 ? 2 : 1; proc.patternChanged(); refreshKnobs(); content.repaint(); } };
+    clearLocks.onClick = [this] { if (stepSel >= 0) { auto& stp = laneSteps()[stepSel]; stp.nLocks = 0; proc.patternChanged(); refreshKnobs(); content.repaint(); } };
+    kindBtn.onClick = [this] { if (stepSel >= 0) { auto& stp = laneSteps()[stepSel]; stp.kind = stp.kind == 1 ? 2 : 1; proc.patternChanged(); refreshKnobs(); content.repaint(); } };
 
     help.setTooltip("Help: turn on to show what each control does when you hover over it.");
     undoBtn.setTooltip("Undo (Ctrl+Z)"); redoBtn.setTooltip("Redo (Ctrl+Shift+Z)");
@@ -104,7 +130,7 @@ DigivertEditor::DigivertEditor(DigivertProcessor& p) : AudioProcessorEditor(p), 
         "Micro timing: nudge this step earlier or later (in 24ths of a step).", "Retrig: repeat this step's note at RATE for its length.", "Retrig rate: 1/16 = once per step, 1/32 = twice, 1/12 and 1/24 = triplets.",
         "Retrig velocity fade: negative fades out, positive fades in."};
     for (int i = 0; i < 9; ++i) { stepKnobs[i].name = sn[i]; stepKnobs[i].setTooltip(sh[i]); }
-    auto st = [this]() -> Step& { return proc.uiPat.t[track].steps[std::max(0, stepSel)]; };
+    auto st = [this]() -> Step& { return laneSteps()[std::max(0, stepSel)]; };
     auto upd = [this] { proc.patternChanged(); content.repaint(); };
     stepKnobs[0].lo = -1; stepKnobs[0].hi = 127; stepKnobs[0].discrete = true; stepKnobs[0].def = -1;
     stepKnobs[0].get = [st] { return st().notes[0] == NONE8 ? -1.0f : (float)st().notes[0]; }; stepKnobs[0].set = [st, upd](float v) { st().notes[0] = v < 0 ? NONE8 : (uint8_t)v; upd(); };
@@ -132,14 +158,10 @@ DigivertEditor::DigivertEditor(DigivertProcessor& p) : AudioProcessorEditor(p), 
 
     for (int i = 0; i < 8; ++i) {
         auto& k = knobs[i];
-        k.get = [this, i] { const int p = knobParam(i); if (p < 0) return 0.0f;
-            if (stepSel >= 0) if (auto* lv = proc.uiPat.t[track].steps[stepSel].findLock(p)) return *lv; return proc.getParam(track, p); };
-        k.set = [this, i](float v) { const int p = knobParam(i); if (p < 0) return;
-            if (stepSel >= 0) { auto& s = proc.uiPat.t[track].steps[stepSel]; if (s.empty()) s.kind = 2; s.setLock(p, v); proc.patternChanged(); content.repaint(); }
-            else proc.setParam(track, p, v);
-            proc.noteUserActivity(); if (p == FX1T || p == FX2T) refreshKnobs(); };
-        k.isLocked = [this, i] { const int p = knobParam(i); return stepSel >= 0 && p >= 0 && proc.uiPat.t[track].steps[stepSel].findLock(p) != nullptr; };
-        k.onClear = [this, i] { const int p = knobParam(i); if (stepSel >= 0 && p >= 0) { proc.uiPat.t[track].steps[stepSel].clearLock(p); proc.patternChanged(); } };
+        k.get = [this, i] { const int pid = knobParam(i); return pid < 0 ? 0.0f : paramValue(pid); };
+        k.set = [this, i](float v) { const int pid = knobParam(i); if (pid >= 0) setParamValue(pid, v); };
+        k.isLocked = [this, i] { const int pid = knobParam(i); return stepSel >= 0 && pid >= 0 && laneSteps()[stepSel].findLock(pid) != nullptr; };
+        k.onClear = [this, i] { const int pid = knobParam(i); if (stepSel >= 0 && pid >= 0) { laneSteps()[stepSel].clearLock(pid); proc.patternChanged(); } };
         k.fmt = [this, i](float v) { return fmtParam(knobParam(i), v); };
     }
     if (props.getUserSettings()->getBoolValue("help", false)) { help.setToggleState(true, juce::dontSendNotification); toggleHelp(); }
@@ -177,10 +199,113 @@ int DigivertEditor::knobParam(int i) const {
     if (kind == TK_MIX && page == 4 && sub == 2) { static const int m[8] = {-1, -1, -1, -1, -1, -1, FX1T, -1}; return m[i]; }
     if (kind == TK_SEND && page == 4 && sub == 2) { static const int m[8] = {-1, -1, -1, ROUT, -1, -1, FX1T, -1}; return m[i]; }
     if ((kind == TK_SEND || kind == TK_MIX) && page == 4 && sub == 1) return -1;
-    if (kind != TK_AUDIO && page == 5) return -1;       // stage 1: bus/send/mix LFOs come with the FX library
+    if (kind != TK_AUDIO && page == 5) return -1;       // bus/send/mix LFOs come with the FX library
     if (kind != TK_AUDIO && page == 6) { return i == 6 ? LEVEL : -1; }
     const int s = std::min(sub, numSub() - 1);
-    return kPages[page][s].knob[i];
+    int p = kPages[page][s].knob[i];
+    if (page == 1) p = s == 0 ? srcKnobs(machine())[i] : -1;
+    if (subMode()) {
+        if (page == 4 && s == 2 && i == 3) return subSel >= 0 ? SROUT : ROUT;
+        if (page == 6) { static const int m[8] = {CHOKE, -1, -1, OCT, CHAIN, EMODE, LEVEL, VCURV}; p = m[i]; }
+        if (p < 0) return -1;
+        const bool trackSends = page == 4 && (p == SND1 || p == SND2 || p == SND3);
+        if (subSel >= 0) return perSub(p) ? p : -1;      // a subtrack shows only its own settings
+        return (!perSub(p) || trackSends) ? p : -1;       // SUPER shows only the shared ones
+    }
+    if (p == SROUT || p == CHOKE) return -1;
+    return p;
+}
+
+float DigivertEditor::paramValue(int p) {
+    if (stepSel >= 0) if (auto* lv = laneSteps()[stepSel].findLock(p)) return *lv;
+    return isSubParam(p) ? proc.getSubParam(track, subSel, p) : proc.getParam(track, p);
+}
+
+void DigivertEditor::setParamValue(int p, float v) {
+    if (stepSel >= 0) { auto& s = laneSteps()[stepSel]; if (s.empty()) s.kind = 2; s.setLock(p, v); proc.patternChanged(); content.repaint(); }
+    else if (isSubParam(p)) proc.setSubParam(track, subSel, p, v);
+    else proc.setParam(track, p, v);
+    proc.noteUserActivity();
+    if (p == FX1T || p == FX2T || p == SYNC) refreshKnobs();
+    if (p == SLOT || p == GRID || p == STRT || p == ENDP || p == LSTR || p == LEND) content.repaint();
+}
+
+void DigivertEditor::setMachine(int m) {
+    if (track >= 8 || m < 0 || m >= M_COUNT) return;
+    proc.setParam(track, MACH, (float)m); proc.noteUserActivity();
+    subSel = 0; stepSel = -1; refreshKnobs(); content.repaint();
+}
+
+void DigivertEditor::showMachineMenu() {
+    if (track >= 8) return;
+    juce::PopupMenu menu; const int cur = machine();
+    for (int m = 0; m < M_COUNT; ++m) menu.addItem(m + 1, kMachNames[m], true, m == cur);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&machBtn),
+        [safe = juce::Component::SafePointer<DigivertEditor>(this)](int r) { if (safe && r > 0) safe->setMachine(r - 1); });
+}
+
+void DigivertEditor::rrMenu() {
+    juce::PopupMenu menu;
+    for (int m = 0; m < 5; ++m) menu.addItem(m + 1, kRrNames[m]);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&rrBtn),
+        [safe = juce::Component::SafePointer<DigivertEditor>(this)](int r) { if (safe && r > 0) { safe->proc.setRoundRobin(safe->track, r - 1); safe->proc.noteUserActivity(); safe->content.repaint(); } });
+}
+
+int DigivertEditor::currentSlot() { return juce::jlimit(0, POOL - 1, (int)std::round(paramValue(SLOT))); }
+
+void DigivertEditor::makeSliceGrid() {
+    if (track >= 8) return;
+    auto smp = proc.slotSample(currentSlot()); auto& ss = proc.uiPat.slices[track]; ss = SliceSet();
+    const int n = juce::jlimit(1, MAX_SLICES, sliceCount);
+    std::vector<float> starts;
+    if (transients && smp && smp->onsets.size() > 1) {
+        // the strongest hits, at least 1/4 of an equal slice apart, then in time order
+        std::vector<int> idx(smp->onsets.size()); for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
+        std::sort(idx.begin(), idx.end(), [&](int a, int b) { return smp->onsetStrength[(size_t)a] > smp->onsetStrength[(size_t)b]; });
+        const double minGap = 0.25 / n; const double L = std::max(1, smp->len() - 1);
+        for (int i : idx) { const float f = (float)(smp->onsets[(size_t)i] / L); bool ok = true; for (float s0 : starts) if (std::fabs(s0 - f) < minGap) ok = false; if (ok) starts.push_back(f); if ((int)starts.size() >= n) break; }
+        std::sort(starts.begin(), starts.end()); if (starts.empty() || starts[0] > 0.0005f) starts.insert(starts.begin(), 0.0f); if ((int)starts.size() > n) starts.resize((size_t)n);
+    } else {
+        for (int i = 0; i < n; ++i) { double f = (double)i / n;
+            if (smp && i > 0) f = zeroCross(*smp, f * smp->len(), (int)(smp->sr * 0.003)) / (double)std::max(1, smp->len() - 1);
+            starts.push_back((float)f); }
+    }
+    ss.n = (int)starts.size();
+    for (int i = 0; i < ss.n; ++i) { ss.st[i] = starts[(size_t)i]; ss.en[i] = i + 1 < ss.n ? starts[(size_t)i + 1] : 1.0f; ss.lp[i] = ss.st[i]; }
+    selSlice = 0; proc.patternChanged(); proc.noteUserActivity(); content.repaint();
+}
+
+void DigivertEditor::sliceLocks(bool random) {
+    if (track >= 8) return;
+    const int count = machine() == M_GRID ? (int)std::round(proc.getParam(track, GRID)) : std::max(1, proc.uiPat.slices[track].n);
+    auto& ts = proc.uiPat.t[track]; int k = 0; juce::Random r;
+    for (int i = 0; i < ts.length; ++i) { auto& st = ts.steps[i]; if (st.kind != 1) continue;
+        st.setLock(SLICE, (float)(random ? r.nextInt(count) + 1 : (k++ % count) + 1)); }
+    proc.patternChanged(); proc.noteUserActivity(); content.repaint();
+}
+
+void DigivertEditor::loadInstrumentDialog() {
+    chooser = std::make_unique<juce::FileChooser>("Load instrument (SFZ file or a folder of samples)", juce::File(), "*.sfz;*.wav;*.aif;*.aiff;*.flac");
+    const int t = track;
+    chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::canSelectDirectories,
+        [safe = juce::Component::SafePointer<DigivertEditor>(this), t](const juce::FileChooser& fc) {
+            if (!safe) return; const auto f = fc.getResult(); if (f != juce::File() && safe->proc.loadInstrument(t, f)) { safe->proc.noteUserActivity(); safe->content.repaint(); } });
+}
+
+juce::String DigivertEditor::waveInfo() {
+    const int m = machine();
+    if (m == M_MULTI || m == M_SUB) {
+        auto sp = proc.instSpec(track);
+        if (sp.empty()) return m == M_SUB ? "No subtracks loaded: press LOAD INSTRUMENT, or drop audio files on the subtrack buttons." : "No instrument loaded: press LOAD INSTRUMENT, or drop an SFZ file or a folder on the track.";
+        int layers = 0, regs = 0; for (auto& z : sp.zones) for (auto& L : z.layers) { ++layers; regs += (int)L.regs.size(); }
+        juce::String s = sp.name + ": " + juce::String((int)sp.zones.size()) + (m == M_SUB ? " subtracks, " : " key zones, ") + juce::String(layers) + " velocity layers, " + juce::String(regs) + " samples";
+        if (!sp.zones.empty() && !sp.zones[0].layers.empty()) s << ", round robin " << kRrNames[juce::jlimit(0, 4, sp.zones[0].layers[0].rr)];
+        return s;
+    }
+    const int slot = currentSlot(); juce::String s = "Slot " + juce::String(slot) + ": " + proc.slotName(slot);
+    if (m == M_SLICE) s << "  |  " << proc.uiPat.slices[track].n << " slices. Drag a marker to move it; double-click to split a slice; right-click a slice to remove it; Alt-drag sets its loop point.";
+    if (m == M_GRID) s << "  |  " << (int)proc.getParam(track, GRID) << " equal slices (on zero crossings).";
+    return s;
 }
 
 juce::String DigivertEditor::fmtParam(int p, float v) const {
@@ -205,6 +330,19 @@ juce::String DigivertEditor::fmtParam(int p, float v) const {
         case EMODE: return iv ? "ADSR" : "AHD";
         case VCURV: return kVcurveNames[juce::jlimit(0, 4, iv)];
         case POLY: case OCT: return juce::String(iv);
+        case MACH: return kMachNames[juce::jlimit(0, M_COUNT - 1, iv)];
+        case SLOT: { if (iv <= 0) return juce::String("OFF"); const auto nm = proc.slotName(iv); return juce::String(iv) + (nm.isEmpty() ? juce::String(": empty") : ": " + nm); }
+        case BARS: return juce::String(kBarsNames[juce::jlimit(0, 13, iv)]) + (iv > 4 ? " bars" : " bar");
+        case SMOD: return kSmodNames[juce::jlimit(0, 3, iv)];
+        case SLICE: return iv <= 0 ? juce::String("NOTE") : juce::String(iv);
+        case ALGO: return kAlgoNames[juce::jlimit(0, 2, iv)];
+        case SYNC: return iv <= 0 ? juce::String("OFF") : juce::String(iv) + " st";
+        case STRC: { const int sync = (int)std::round(const_cast<DigivertEditor*>(this)->paramValue(SYNC));
+            if (sync > 0) { static const char* d[5] = {"x1/8", "x1/4", "x1/2", "x1", "x2"}; return d[juce::jlimit(0, 4, (int)std::lround((v - 106.0f) / 21.0f) + 3)]; }
+            return juce::String(std::pow(2.0, v / 127.0 * 6.0 - 5.0), 3) + "x"; }
+        case SROUT: return kSroutNames[juce::jlimit(0, 3, iv)];
+        case CHOKE: return kChokeNames[juce::jlimit(0, 2, iv)];
+        case SLEN: case GRID: return juce::String(iv);
         default: break;
     }
     if (p >= F1A && p <= F2H) {
@@ -228,20 +366,30 @@ void DigivertEditor::refreshKnobs() {
         }
         if (p == FX1T || p == FX2T) tip = "Pick the insert effect. Its knobs are on the FX 1 / FX 2 pages.";
         k.setTooltip(tip + (stepSel >= 0 ? "\n(Step selected: turning this sets a lock for that step. Right-click clears it.)" : ""));
-        k.set = [this, i](float v) { const int pp = knobParam(i); if (pp < 0) return;
-            if (stepSel >= 0) { auto& s = proc.uiPat.t[track].steps[stepSel]; if (s.empty()) s.kind = 2; s.setLock(pp, v); proc.patternChanged(); content.repaint(); }
-            else proc.setParam(track, pp, v);
-            proc.noteUserActivity(); if (pp == FX1T || pp == FX2T) refreshKnobs(); };
+        k.set = [this, i](float v) { const int pp = knobParam(i); if (pp >= 0) setParamValue(pp, v); };
+        if (isSubParam(p)) k.def = kParams[p].def;
         k.repaint();
     }
     for (auto& k : stepKnobs) { k.setVisible(stepSel >= 0 && kindOf(track) == TK_AUDIO); k.repaint(); }
+    const int mach = machine();
+    machBtn.setVisible(page == 1 && track < 8); machBtn.setButtonText("MACHINE: " + juce::String(kMachNames[mach]));
+    const bool wv = waveVisible(), sliceM = mach == M_SLICE, gridM = mach == M_GRID, instM = mach == M_MULTI || mach == M_SUB;
+    for (auto& k : knobs) k.setVisible(!wv);
+    for (auto* b : {&cntDown, &cntUp, &transBtn, &gridBtn}) b->setVisible(wv && sliceM);
+    linBtn.setVisible(wv && (sliceM || gridM)); rndBtn.setVisible(wv && (sliceM || gridM));
+    instBtn.setVisible(wv && instM); rrBtn.setVisible(wv && instM);
+    for (int i = 0; i < 9; ++i) { subBtns[i].setVisible(subMode()); subBtns[i].setToggleState(i - 1 == subSel, juce::dontSendNotification);
+        subBtns[i].setColour(juce::TextButton::buttonOnColourId, pal::accent); }
+    loadBtn.setButtonText(instM ? (mach == M_SUB && subSel >= 0 ? "LOAD SUB " + juce::String(subSel + 1) : juce::String("LOAD INSTR.")) : juce::String("LOAD SAMPLE"));
+    loadBtn.setTooltip(instM ? (mach == M_SUB ? "Load a sample onto the selected subtrack (or, with SUPER selected, a whole instrument: SFZ file or folder)." : "Load an instrument: an SFZ file or a folder of samples named by note.")
+                             : "Load a WAV/AIFF/FLAC into the project's sample pool and play it on this track. With a step selected it becomes a sample lock on that step. You can also drag files onto a track.");
     clearLocks.setVisible(stepSel >= 0); kindBtn.setVisible(stepSel >= 0);
     if (stepSel >= 0) kindBtn.setButtonText(proc.uiPat.t[track].steps[stepSel].kind == 2 ? "LOCK TRIG" : "NOTE TRIG");
     spdBtn.setButtonText(kSpeedNames[proc.uiPat.t[track].speed]);
-    loadBtn.setEnabled(track < 8); kitBtn.setEnabled(track < 8);
+    loadBtn.setEnabled(track < 8); kitBtn.setEnabled(track < 8 && machine() != M_MULTI && machine() != M_SUB);
 }
 
-void DigivertEditor::selectTrack(int t) { track = t; stepSel = -1; seqPage = 0; refreshKnobs(); content.repaint(); }
+void DigivertEditor::selectTrack(int t) { track = t; stepSel = -1; seqPage = 0; subSel = 0; refreshKnobs(); content.repaint(); }
 void DigivertEditor::selectStep(int s) { stepSel = (stepSel == s) ? -1 : s; refreshKnobs(); content.repaint(); }
 
 // geometry (design coordinates)
@@ -259,6 +407,11 @@ void DigivertEditor::layout() {
     for (int i = 0; i < 9; ++i) stepKnobs[i].setBounds(230 + i * 96, 424, 92, 96);
     clearLocks.setBounds(1094, 430, 94, 40); kindBtn.setBounds(1094, 476, 94, 40);
     lenDown.setBounds(230, 600, 32, 28); lenUp.setBounds(370, 600, 32, 28); spdBtn.setBounds(420, 600, 70, 28);
+    machBtn.setBounds(860, 108, 330, 30);
+    cntDown.setBounds(230, 352, 36, 36); cntUp.setBounds(356, 352, 36, 36); transBtn.setBounds(400, 352, 130, 36); gridBtn.setBounds(538, 352, 170, 36);
+    linBtn.setBounds(716, 352, 150, 36); rndBtn.setBounds(874, 352, 150, 36);
+    instBtn.setBounds(230, 352, 200, 36); rrBtn.setBounds(438, 352, 200, 36);
+    for (int i = 0; i < 9; ++i) subBtns[i].setBounds(subBtnRect(i));
 }
 
 void DigivertEditor::paint(juce::Graphics& g) { g.fillAll(pal::bg); }
@@ -267,7 +420,7 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
     auto& e = ed; auto& pr = e.proc;
     g.fillAll(pal::bg);
     g.setColour(pal::accent); g.setFont(juce::FontOptions(30.0f, juce::Font::bold)); g.drawText("DIGIVERT", 14, 10, 220, 40, juce::Justification::centredLeft);
-    g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("stage 1 build", 196, 22, 140, 20, juce::Justification::centredLeft);
+    g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("stage 2 build", 196, 22, 140, 20, juce::Justification::centredLeft);
     // tracks
     for (int t = 0; t < NUM_TRACKS; ++t) {
         auto r = e.trackRect(t).toFloat(); const bool on = t == e.track;
@@ -286,6 +439,47 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
     for (int i = 0; i < e.numSub(); ++i) { auto r = e.subTabRect(i).toFloat(); const bool on = i == std::min(e.sub, e.numSub() - 1);
         g.setColour(on ? pal::panel2.brighter(0.2f) : pal::panel); g.fillRoundedRectangle(r, 5);
         g.setColour(on ? pal::accent : pal::dim); g.setFont(juce::FontOptions(13.0f, juce::Font::bold)); g.drawText(kPages[e.page][i].title, r.toNearestInt(), juce::Justification::centred); }
+    // SRC > WAVE: waveform, markers, slices
+    if (e.waveVisible()) {
+        const auto wr = e.waveRect(); g.setColour(pal::panel); g.fillRoundedRectangle(wr.toFloat(), 8);
+        const int mach = e.machine(); const Sample* smp = nullptr; InstPtr keep; SamplePtr keepS;
+        if (mach == M_MULTI || mach == M_SUB) { keep = pr.instrument(e.track);
+            if (keep) { int zi = -1; if (mach == M_SUB) zi = std::max(0, e.subSel); else { int best = 1 << 20; for (int i = 0; i < (int)keep->zones.size(); ++i) { const int d = std::abs(keep->zones[(size_t)i].root - 60); if (d < best) { best = d; zi = i; } } }
+                if (zi >= 0 && zi < (int)keep->zones.size() && !keep->zones[(size_t)zi].layers.empty() && !keep->zones[(size_t)zi].layers[0].regs.empty()) smp = keep->zones[(size_t)zi].layers[0].regs[0].s; } }
+        else { keepS = pr.slotSample(e.currentSlot()); smp = keepS.get(); }
+        const auto area = wr.reduced(8).withTrimmedBottom(26); const int W = area.getWidth();
+        if (smp && smp->len() > 1) {
+            if (smp != e.waveSmp || (int)e.waveMin.size() != W) {
+                e.waveSmp = smp; e.waveMin.assign((size_t)W, 0.0f); e.waveMax.assign((size_t)W, 0.0f);
+                const int n = smp->len();
+                for (int x = 0; x < W; ++x) { const int a = (int)((juce::int64)x * n / W), b = std::max(a + 1, (int)((juce::int64)(x + 1) * n / W)); float mn = 0, mx = 0;
+                    for (int i = a; i < b && i < n; i += std::max(1, (b - a) / 64)) { mn = std::min(mn, smp->L[(size_t)i]); mx = std::max(mx, smp->L[(size_t)i]); }
+                    e.waveMin[(size_t)x] = mn; e.waveMax[(size_t)x] = mx; }
+            }
+            float pk = 1e-6f; for (int x = 0; x < W; ++x) pk = std::max(pk, std::max(-e.waveMin[(size_t)x], e.waveMax[(size_t)x]));
+            const float cy = (float)area.getCentreY(), hh = area.getHeight() * 0.48f / pk;
+            auto fx = [&](double f) { return (float)area.getX() + (float)(f * W); };
+            // slices / grid shading
+            if (mach == M_SLICE) { const auto& ss = pr.uiPat.slices[e.track];
+                for (int i = 0; i < ss.n; ++i) { const float x0 = fx(ss.st[i]), x1 = fx(ss.en[i]);
+                    g.setColour((i == e.selSlice ? pal::sel : (i % 2 ? pal::panel2 : pal::panel2.brighter(0.08f))).withAlpha(i == e.selSlice ? 0.35f : 1.0f)); g.fillRect(x0, (float)area.getY(), std::max(1.0f, x1 - x0), (float)area.getHeight());
+                    g.setColour(pal::text); g.drawLine(x0, (float)area.getY(), x0, (float)area.getBottom(), 1.5f);
+                    g.setColour(pal::lock.withAlpha(0.8f)); const float xl = fx(ss.lp[i]); if (std::fabs(xl - x0) > 1) { for (float yy = (float)area.getY(); yy < area.getBottom(); yy += 8) g.drawLine(xl, yy, xl, yy + 4, 1.0f); }
+                    g.setColour(pal::dim); g.setFont(juce::FontOptions(11.0f, juce::Font::bold)); g.drawText(juce::String(i + 1), (int)x0 + 3, area.getY() + 2, 30, 14, juce::Justification::left); } }
+            if (mach == M_GRID) { const int gN = (int)std::round(e.paramValue(GRID)); g.setColour(pal::dim.withAlpha(0.6f)); for (int i = 1; i < gN; ++i) { const float xx = fx((double)i / gN); g.drawLine(xx, (float)area.getY(), xx, (float)area.getBottom(), 1.0f); } }
+            g.setColour(pal::accent.withAlpha(0.9f));
+            for (int x = 0; x < W; ++x) g.drawVerticalLine(area.getX() + x, cy - e.waveMax[(size_t)x] * hh, cy - e.waveMin[(size_t)x] * hh + 1);
+            auto marker = [&](double f, juce::Colour c, const char* lbl) { const float xx = fx(f); g.setColour(c); g.drawLine(xx, (float)area.getY(), xx, (float)area.getBottom(), 2.0f);
+                g.setFont(juce::FontOptions(11.0f, juce::Font::bold)); g.drawText(lbl, (int)xx + 3, area.getBottom() - 16, 40, 14, juce::Justification::left); };
+            if (mach == M_SINGLE || mach == M_REPITCH || mach == M_STRETCH || mach == M_STRETCHER) { marker(e.paramValue(STRT) / 127.0, pal::play, "STRT"); marker(e.paramValue(ENDP) / 127.0, pal::note, "END"); }
+            if (mach == M_SINGLE) { marker(e.paramValue(LSTR) / 127.0, pal::lock, "LSTR"); marker(e.paramValue(LEND) / 127.0, pal::lock, "LEND"); }
+            if (mach == M_SUB) { marker(e.paramValue(STRT) / 127.0, pal::play, "STRT"); marker(e.paramValue(ENDP) / 127.0, pal::note, "END"); }
+        } else { g.setColour(pal::dim); g.setFont(juce::FontOptions(16.0f)); g.drawText("no sample", area, juce::Justification::centred); }
+        g.setColour(pal::text); g.setFont(juce::FontOptions(13.0f));
+        g.drawFittedText(e.waveInfo(), wr.reduced(10, 4).removeFromBottom(22), juce::Justification::centredLeft, 1);
+        if (mach == M_SLICE) { g.setColour(pal::text); g.setFont(juce::FontOptions(15.0f, juce::Font::bold)); g.drawText(juce::String(e.sliceCount), 266, 352, 90, 36, juce::Justification::centred); }
+    }
+    if (e.subMode()) { g.setColour(pal::dim); g.setFont(juce::FontOptions(12.0f)); g.drawText(e.subSel < 0 ? "Editing the SUPER track (shared FX, routing, level)" : "Editing subtrack " + juce::String(e.subSel + 1) + ": its lane and its own settings", 230, 528, 900, 18, juce::Justification::centredLeft); }
     // step editor title
     if (e.stepSel >= 0) { g.setColour(pal::sel); g.setFont(juce::FontOptions(14.0f, juce::Font::bold));
         g.drawText("STEP " + juce::String(e.stepSel + 1) + " selected: the knobs above now set LOCKS for this step", 230, 402, 900, 18, juce::Justification::centredLeft); }
@@ -300,7 +494,7 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
     const int ps = pr.playStep[e.track].load();
     for (int s = 0; s < 16; ++s) {
         const int idx = e.seqPage * 16 + s; auto r = e.stepRect(s).toFloat();
-        const bool inRange = idx < ts.length; const auto& st = ts.steps[std::min(idx, MAX_STEPS - 1)];
+        const bool inRange = idx < ts.length; const auto& st = e.laneSteps()[std::min(idx, MAX_STEPS - 1)];
         juce::Colour c = !inRange ? pal::bg.brighter(0.04f) : st.kind == 1 ? pal::note : st.kind == 2 ? pal::lock : pal::panel;
         g.setColour(c); g.fillRoundedRectangle(r, 6);
         if (idx == e.stepSel) { g.setColour(pal::sel); g.drawRoundedRectangle(r.reduced(1), 6, 3); }
@@ -319,17 +513,64 @@ void DigivertEditor::Content::mouseDown(const juce::MouseEvent& ev) {
     auto& e = ed; const auto p = ev.getPosition();
     e.proc.noteUserActivity();
     for (int t = 0; t < NUM_TRACKS; ++t) if (e.trackRect(t).contains(p)) { e.selectTrack(t); return; }
+    if (e.waveVisible() && e.machine() == M_SLICE && e.waveRect().contains(p)) {
+        auto& ss = e.proc.uiPat.slices[e.track]; const auto wr = e.waveRect().reduced(8);
+        const float f = juce::jlimit(0.0f, 1.0f, (float)(ev.position.x - wr.getX()) / (float)wr.getWidth());
+        const int at = sliceAt(ss, f);
+        if (ev.mods.isPopupMenu()) {   // remove the slice area (the audio stays)
+            if (at >= 0) { for (int k = at; k < ss.n - 1; ++k) { ss.st[k] = ss.st[k + 1]; ss.en[k] = ss.en[k + 1]; ss.lp[k] = ss.lp[k + 1]; } --ss.n; e.selSlice = -1; e.proc.patternChanged(); repaint(); }
+            return; }
+        if (ev.mods.isAltDown() && at >= 0) { e.dragSlice = at; e.dragKind = 2; e.selSlice = at; mouseDrag(ev); return; }
+        const float tol = 6.0f / (float)wr.getWidth();
+        for (int i = 0; i < ss.n; ++i) if (std::fabs(ss.st[i] - f) < tol) { e.dragSlice = i; e.dragKind = 0; e.selSlice = i; repaint(); return; }
+        if (ss.n > 0 && std::fabs(ss.en[ss.n - 1] - f) < tol) { e.dragSlice = ss.n - 1; e.dragKind = 1; repaint(); return; }
+        e.selSlice = at; repaint(); return;
+    }
     for (int i = 0; i < 7; ++i) if (e.pageTabRect(i).contains(p)) { if (e.page == i) e.sub = (e.sub + 1) % e.numSub(); else { e.page = i; e.sub = 0; } e.refreshKnobs(); repaint(); return; }
     for (int i = 0; i < e.numSub(); ++i) if (e.subTabRect(i).contains(p)) { e.sub = i; e.refreshKnobs(); repaint(); return; }
     const int pages = (e.proc.uiPat.t[e.track].length + 15) / 16;
     for (int i = 0; i < pages; ++i) if (e.seqPageRect(i).contains(p)) { e.seqPage = i; repaint(); return; }
     for (int s = 0; s < 16; ++s) if (e.stepRect(s).contains(p)) { e.stepClicked(e.seqPage * 16 + s, ev); return; }
 }
-void DigivertEditor::Content::mouseUp(const juce::MouseEvent&) {}
+void DigivertEditor::Content::mouseUp(const juce::MouseEvent&) { if (ed.dragSlice >= 0) { ed.dragSlice = -1; ed.proc.patternChanged(); } }
+
+void DigivertEditor::Content::mouseMove(const juce::MouseEvent& ev) {
+    auto& e = ed; const bool onWave = e.waveVisible() && e.waveRect().contains(ev.getPosition());
+    setTooltip(onWave && e.machine() == M_SLICE ? "Slice editor: drag a white marker to move a slice start (it moves the previous slice's end with it). Double-click to split a slice in two. "
+                                                  "Right-click a slice to remove it (the audio stays). Alt-drag inside a slice to set its loop point (yellow, used by the loop play modes)."
+               : onWave ? "The sample this track plays, with its start, end and loop points." : juce::String());
+}
+
+
+void DigivertEditor::Content::mouseDrag(const juce::MouseEvent& ev) {
+    auto& e = ed; if (e.dragSlice < 0 || e.track >= 8) return;
+    auto& ss = e.proc.uiPat.slices[e.track]; const auto wr = e.waveRect().reduced(8);
+    const float f = juce::jlimit(0.0f, 1.0f, (float)(ev.position.x - wr.getX()) / (float)wr.getWidth()); const float gap = 0.0005f;
+    const int i = e.dragSlice; if (i >= ss.n) return;
+    if (e.dragKind == 0) {
+        const float lo = i > 0 ? ss.st[i - 1] + gap : 0.0f, hi = ss.en[i] - gap;
+        const float old = ss.st[i]; const float nv = juce::jlimit(lo, std::max(lo, hi), f);
+        if (i > 0 && std::fabs(ss.en[i - 1] - old) < 1e-6f) ss.en[i - 1] = nv;     // linked to the previous slice's end
+        ss.st[i] = nv; if (ss.lp[i] < nv || std::fabs(ss.lp[i] - old) < 1e-6f) ss.lp[i] = nv;
+    } else if (e.dragKind == 1) ss.en[i] = juce::jlimit(ss.st[i] + gap, 1.0f, f);
+    else ss.lp[i] = juce::jlimit(ss.st[i], ss.en[i], f);
+    e.proc.patternChanged(); repaint();
+}
+
+void DigivertEditor::Content::mouseDoubleClick(const juce::MouseEvent& ev) {
+    auto& e = ed; if (!e.waveVisible() || e.machine() != M_SLICE || !e.waveRect().contains(ev.getPosition())) return;
+    auto& ss = e.proc.uiPat.slices[e.track]; const auto wr = e.waveRect().reduced(8);
+    const float f = juce::jlimit(0.0f, 1.0f, (float)(ev.position.x - wr.getX()) / (float)wr.getWidth());
+    if (ss.n == 0) { ss.n = 1; ss.st[0] = 0; ss.en[0] = 1; ss.lp[0] = 0; }
+    const int i = sliceAt(ss, f); if (i < 0 || ss.n >= MAX_SLICES || f - ss.st[i] < 0.001f || ss.en[i] - f < 0.001f) return;
+    for (int k = ss.n; k > i + 1; --k) { ss.st[k] = ss.st[k - 1]; ss.en[k] = ss.en[k - 1]; ss.lp[k] = ss.lp[k - 1]; }
+    ss.st[i + 1] = f; ss.en[i + 1] = ss.en[i]; ss.lp[i + 1] = f; ss.en[i] = f; if (ss.lp[i] > f) ss.lp[i] = ss.st[i]; ++ss.n;
+    e.selSlice = i + 1; e.proc.patternChanged(); e.proc.noteUserActivity(); repaint();
+}
 
 void DigivertEditor::stepClicked(int s, const juce::MouseEvent& ev) {
     auto& ts = proc.uiPat.t[track]; if (s >= ts.length) return;
-    auto& st = ts.steps[s];
+    auto& st = laneSteps()[s];
     if (ev.mods.isPopupMenu()) { selectStep(s); return; }
     if (ev.mods.isCommandDown() || ev.mods.isCtrlDown()) st.kind = st.kind == 2 ? 0 : 2;
     else { if (st.kind == 1) { st = Step(); if (stepSel == s) stepSel = -1; } else st.kind = 1; }
@@ -338,19 +579,35 @@ void DigivertEditor::stepClicked(int s, const juce::MouseEvent& ev) {
 }
 
 void DigivertEditor::loadSampleDialog() {
+    if (track >= 8) return;
+    const int mach = machine();
+    if (mach == M_MULTI || (mach == M_SUB && subSel < 0)) { loadInstrumentDialog(); return; }
     chooser = std::make_unique<juce::FileChooser>("Load sample", juce::File(), "*.wav;*.aif;*.aiff;*.flac");
-    const int t = track;
+    const int t = track, sb = mach == M_SUB ? subSel : -1, step = stepSel;
     chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-        [safe = juce::Component::SafePointer<DigivertEditor>(this), t](const juce::FileChooser& fc) {
-            if (!safe) return; const auto f = fc.getResult(); if (f.existsAsFile() && safe->proc.loadSample(t, f)) { safe->proc.noteUserActivity(); safe->content.repaint(); } });
+        [safe = juce::Component::SafePointer<DigivertEditor>(this), t, sb, step](const juce::FileChooser& fc) {
+            if (!safe) return; const auto f = fc.getResult(); if (!f.existsAsFile()) return;
+            const bool ok = sb >= 0 ? safe->proc.setSubtrackSample(t, sb, f) : safe->proc.loadSample(t, f, step) > 0;
+            if (ok) { safe->proc.noteUserActivity(); safe->refreshKnobs(); safe->content.repaint(); } });
 }
 
 void DigivertEditor::filesDropped(const juce::StringArray& files, int x, int y) {
     const auto p = content.getLocalPoint(this, juce::Point<int>(x, y));
-    int t = track; for (int i = 0; i < 8; ++i) if (trackRect(i).contains(p)) t = i;
-    if (t >= 8 || files.isEmpty()) return;
-    for (int i = 0; i < files.size() && t + i < 8; ++i) proc.loadSample(t + i, juce::File(files[i]));
-    proc.noteUserActivity(); content.repaint();
+    if (files.isEmpty()) return;
+    // onto a subtrack button: that subtrack (and the next ones for several files)
+    if (subMode()) for (int i = 1; i < 9; ++i) if (subBtnRect(i).contains(p)) {
+        for (int k = 0; k < files.size() && i - 1 + k < NUM_SUB; ++k) proc.setSubtrackSample(track, i - 1 + k, juce::File(files[k]));
+        proc.noteUserActivity(); refreshKnobs(); content.repaint(); return; }
+    int t = track; bool onTrack = false; for (int i = 0; i < 8; ++i) if (trackRect(i).contains(p)) { t = i; onTrack = true; }
+    if (t >= 8) return;
+    const juce::File f0(files[0]); const int mach = (int)std::round(proc.getParam(t, MACH));
+    if (mach == M_MULTI || mach == M_SUB) {
+        if (mach == M_SUB && !f0.isDirectory() && !f0.hasFileExtension("sfz")) { const int first = t == track ? std::max(0, subSel) : 0;
+            for (int k = 0; k < files.size() && first + k < NUM_SUB; ++k) proc.setSubtrackSample(t, first + k, juce::File(files[k])); }
+        else proc.loadInstrument(t, f0);
+    } else if (!onTrack && t == track && stepSel >= 0) proc.loadSample(t, f0, stepSel);      // onto the editor with a step selected: sample lock
+    else for (int i = 0; i < files.size() && t + i < 8; ++i) proc.loadSample(t + i, juce::File(files[i]));
+    proc.noteUserActivity(); refreshKnobs(); content.repaint();
 }
 
 bool DigivertEditor::keyPressed(const juce::KeyPress& k) {

@@ -32,8 +32,9 @@ public:
     void filesDropped(const juce::StringArray&, int x, int y) override;
     static constexpr int W = 1200, H = 760;
 private:
-    struct Content : juce::Component { DigivertEditor& ed; explicit Content(DigivertEditor& e) : ed(e) {}
-        void paint(juce::Graphics& g) override; void mouseDown(const juce::MouseEvent&) override; void mouseUp(const juce::MouseEvent&) override; };
+    struct Content : juce::Component, juce::SettableTooltipClient { DigivertEditor& ed; explicit Content(DigivertEditor& e) : ed(e) {}
+        void paint(juce::Graphics& g) override; void mouseDown(const juce::MouseEvent&) override; void mouseUp(const juce::MouseEvent&) override;
+        void mouseDrag(const juce::MouseEvent&) override; void mouseDoubleClick(const juce::MouseEvent&) override; void mouseMove(const juce::MouseEvent&) override; };
     void timerCallback() override;
     void layout();
     void refreshKnobs();
@@ -45,15 +46,43 @@ private:
     void toggleHelp();
     void loadSampleDialog();
     int knobParam(int i) const;
+  public:   // used by the headless test
+    int machine() const { return track < 8 ? (int)std::round(proc.getParam(track, dv::MACH)) : 0; }
+    bool subMode() const { return track < 8 && machine() == dv::M_SUB; }
+    dv::Step* laneSteps() { return subMode() && subSel >= 0 ? proc.uiPat.sub[track][subSel] : proc.uiPat.t[track].steps; }
+    bool isSubParam(int p) const { return subMode() && subSel >= 0 && dv::perSub(p); }
+    float paramValue(int p);                    // what a knob shows: the step's lock, the subtrack's value or the track's
+    void setParamValue(int p, float v);
+    void setMachine(int m);
+    void setPage(int pg, int sb) { page = pg; sub = sb; refreshKnobs(); content.repaint(); }
+    void setSubSel(int s) { subSel = s; stepSel = -1; refreshKnobs(); content.repaint(); }
+    void selectTrackPublic(int t) { selectTrack(t); }
+    juce::Rectangle<int> waveRect() const { return {230, 142, 960, 204}; }
+    juce::Rectangle<int> subBtnRect(int i) const { return {230 + i * 106, 548, 100, 40}; }
+  private:
+    void showMachineMenu();
+    void layoutWaveButtons();
+    void makeSliceGrid(); void sliceLocks(bool random);
+    void loadInstrumentDialog();
+    void rrMenu();
+    bool waveVisible() const { return page == 1 && sub == 1 && track < 8; }
+    int currentSlot();
+    juce::String waveInfo();
+    // waveform cache
+    const dv::Sample* waveSmp = nullptr; std::vector<float> waveMin, waveMax;
+    int dragSlice = -1, dragKind = 0;   // 0 start (linked to the previous end), 1 last end, 2 loop point
+    int sliceCount = 16; bool transients = false; int selSlice = -1;
 
     DigivertProcessor& proc;
     Content content{*this};
     std::unique_ptr<juce::TooltipWindow> tips;
     juce::TextButton help{"?"}, loadBtn{"LOAD SAMPLE"}, kitBtn{"KIT SOUND"}, fillBtn{"FILL"}, lenDown{"-"}, lenUp{"+"}, spdBtn{"1X"}, clearLocks{"CLEAR LOCKS"}, kindBtn{"NOTE TRIG"};
+    juce::TextButton machBtn{"MACHINE"}, cntDown{"-"}, cntUp{"+"}, transBtn{"TRANSIENTS"}, gridBtn{"MAKE SLICE GRID"}, linBtn{"LINEAR LOCKS"}, rndBtn{"RANDOM LOCKS"},
+        instBtn{"LOAD INSTRUMENT"}, rrBtn{"ROUND ROBIN"}, subBtns[9];
     UndoArrow undoBtn{false}, redoBtn{true};
     Knob knobs[8], stepKnobs[9], swing;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::ApplicationProperties props;
-    int track = 0, page = 1, sub = 0, stepSel = -1, seqPage = 0;
+    int track = 0, page = 1, sub = 0, stepSel = -1, seqPage = 0, subSel = 0;
     bool resizing = false;
 };
