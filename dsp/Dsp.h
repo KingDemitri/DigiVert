@@ -58,6 +58,11 @@ struct Biquad {
                      A0 = (A + 1) - (A - 1) * cw + sA; A1 = 2 * ((A - 1) - (A + 1) * cw); A2 = (A + 1) - (A - 1) * cw - sA; }
         b0 = B0 / A0; b1 = B1 / A0; b2 = B2 / A0; a1 = A1 / A0; a2 = A2 / A0;
     }
+    void peak(float hz, float sr, float db, float q) {
+        hz = clampf(hz, 10.0f, sr * 0.45f); q = clampf(q, 0.1f, 30.0f);
+        const float A = std::pow(10.0f, db / 40.0f), w = 2 * kPi * hz / sr, al = std::sin(w) / (2 * q), cw = std::cos(w), A0 = 1 + al / A;
+        b0 = (1 + al * A) / A0; b1 = -2 * cw / A0; b2 = (1 - al * A) / A0; a1 = b1; a2 = (1 - al / A) / A0;
+    }
     inline float tick(float x) { const float y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; if (!(std::fabs(z1) < 1e6f)) { z1 = z2 = 0; return 0; } return y; }
     void reset() { z1 = z2 = 0; }
 };

@@ -52,6 +52,7 @@ private:
     bool isSubParam(int p) const { return subMode() && subSel >= 0 && dv::perSub(p); }
     float paramValue(int p);                    // what a knob shows: the step's lock, the subtrack's value or the track's
     void setParamValue(int p, float v);
+    void pickFx(int p, int type);
     void setMachine(int m);
     void setPage(int pg, int sb) { page = pg; sub = sb; refreshKnobs(); content.repaint(); }
     void setSubSel(int s) { subSel = s; stepSel = -1; refreshKnobs(); content.repaint(); }

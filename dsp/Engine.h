@@ -926,6 +926,8 @@ struct Engine {
             const int type = (int)pv(t, slot == 0 ? FX1T : FX2T); if (type == FX_BYPASS) return;
             float p[8]; for (int i = 0; i < 8; ++i) p[i] = pv(t, (slot == 0 ? F1A : F2A) + i);
             ctx.stepsPerSec = bpm / 60.0f * 4.0f * kSpeeds[pat.t[t].speed]; ctx.noteTrig = trigged[t];
+            ctx.loopSteps = pat.t[t].length; ctx.playing = hi.playing; ctx.stepPos = hi.playing ? hi.ppq * 4.0 * kSpeeds[pat.t[t].speed] : -1.0;
+            ctx.gate = false; if (t < 8) for (const auto& v : voices[t]) if (v.active && v.gate) { ctx.gate = true; break; }
             fx[t][slot].process(type, p, trk[t][0], trk[t][1], n, ctx, kindOf(t) == TK_SEND);
         };
         auto addTo = [&](int dst, float g, float* const* src) {   // dst: 0 MIX(track 15), 1-4 bus, 5-11 out 2-8
@@ -938,7 +940,8 @@ struct Engine {
             int r = (int)pv(t, ROUT); if (!allowBus && r >= 1 && r <= 4) r = 0;
             const float lv = levelGain(pv(t, LEVEL));
             float* src[2] = {trk[t][0], trk[t][1]};
-            if (kindOf(t) != TK_SEND) for (int s = 0; s < 3; ++s) { const float g = pv(t, SND1 + s) / 127.0f; if (g > 0.001f && t != 12 + s) { float* d[2] = {trk[12 + s][0], trk[12 + s][1]}; for (int c = 0; c < 2; ++c) for (int i = 0; i < n; ++i) d[c][i] += src[c][i] * g * lv; } }
+            for (int s = 0; s < 3; ++s) { if (kindOf(t) == TK_SEND && 12 + s <= t) continue;   // sends only feed later sends (Digitakt chorus > delay > reverb), so no loops
+                const float g = pv(t, SND1 + s) / 127.0f; if (g > 0.001f && t != 12 + s) { float* d[2] = {trk[12 + s][0], trk[12 + s][1]}; for (int c = 0; c < 2; ++c) for (int i = 0; i < n; ++i) d[c][i] += src[c][i] * g * lv; } }
             addTo(r, lv, src);
         };
         auto addInj = [&](int t, int k) { for (int c = 0; c < 2; ++c) for (int i = 0; i < n; ++i) trk[t][c][i] += inj[t][k][c][i]; };
@@ -946,7 +949,11 @@ struct Engine {
         for (int t = 8; t < 12; ++t) { fxRun(t, 0); fxRun(t, 1); routeTrack(t, false); }
         for (int t = 12; t < 15; ++t) { fxRun(t, 0); routeTrack(t, false); }
         fxRun(15, 0);
-        const float mixLv = levelGain(pv(15, LEVEL));
+        const float mixLv = levelGain(pv(15, LEVEL)), movd = pv(15, MOVD) / 127.0f;
+        if (movd > 0.001f) {   // master overdrive: asymmetric soft clip, level-compensated so low settings stay at about the same loudness
+            const float drv = 1.0f + movd * movd * 24.0f, comp = 1.0f / (1.0f + 0.35f * std::log2(drv));
+            for (int c = 0; c < 2; ++c) for (int i = 0; i < n; ++i) { const float x = trk[15][c][i] * drv; trk[15][c][i] = (std::tanh(x + 0.08f * movd) - std::tanh(0.08f * movd)) * comp; }
+        }
         for (int i = 0; i < n; ++i) { outs[0][0][i] = trk[15][0][i] * mixLv; outs[0][1][i] = trk[15][1][i] * mixLv; }
         for (int o = 1; o < NUM_OUTS; ++o) if (o >= numOutPairs) for (int c = 0; c < 2; ++c) for (int i = 0; i < n; ++i) outs[0][c][i] += outs[o][c][i];
         for (int o = 0; o < numOutPairs && o < NUM_OUTS; ++o) for (int c = 0; c < 2; ++c) {

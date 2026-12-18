@@ -210,8 +210,9 @@ int DigivertEditor::numSub() const { int n = 0; for (int i = 0; i < 3; ++i) if (
 int DigivertEditor::knobParam(int i) const {
     const auto kind = kindOf(track);
     if (kind != TK_AUDIO && (page == 1 || page == 2 || page == 3 || page == 0)) { if (page == 0 && i < 4) return kPages[0][0].knob[i]; return -1; }
-    if (kind == TK_MIX && page == 4 && sub == 2) { static const int m[8] = {-1, -1, -1, -1, -1, -1, FX1T, -1}; return m[i]; }
-    if (kind == TK_SEND && page == 4 && sub == 2) { static const int m[8] = {-1, -1, -1, ROUT, -1, -1, FX1T, -1}; return m[i]; }
+    if (kind == TK_MIX && page == 4 && sub == 2) { static const int m[8] = {MOVD, -1, -1, -1, -1, -1, FX1T, -1}; return m[i]; }
+    if (kind == TK_SEND && page == 4 && sub == 2) { static const int m[8] = {-1, SND2, SND3, ROUT, -1, -1, FX1T, -1};
+        if ((m[i] == SND2 && track >= 13) || (m[i] == SND3 && track >= 14)) return -1; return m[i]; }
     if ((kind == TK_SEND || kind == TK_MIX) && page == 4 && sub == 1) return -1;
     if (kind != TK_AUDIO && page == 5) return -1;       // bus/send/mix LFOs come with the FX library
     if (kind != TK_AUDIO && page == 6) { return i == 6 ? LEVEL : -1; }
@@ -246,6 +247,13 @@ void DigivertEditor::setParamValue(int p, float v) {
     proc.noteUserActivity();
     if (p == FX1T || p == FX2T || p == SYNC) refreshKnobs();
     if (p == SLOT || p == GRID || p == STRT || p == ENDP || p == LSTR || p == LEND || p == WT1 || p == WT2 || p == O1PS || p == O2PS || p == GPOS) content.repaint();
+}
+
+void DigivertEditor::pickFx(int p, int type) {
+    // A plain pick (no step selected) also loads the effect's starting knob values, like choosing a machine on the hardware.
+    const int before = (int)paramValue(p);
+    setParamValue(p, (float)type);
+    if (stepSel < 0 && type != before) { const int base = p == FX1T ? F1A : F2A; for (int k = 0; k < 8; ++k) proc.setParam(track, base + k, kFx[type].def[k]); refreshKnobs(); }
 }
 
 void DigivertEditor::setMachine(int m) {
@@ -385,6 +393,20 @@ juce::String DigivertEditor::fmtParam(int p, float v) const {
         const int slot = p >= F2A ? 1 : 0; const int type = (int)proc.getParam(track, slot ? FX2T : FX1T);
         if (type == FX_DELAY && p - (slot ? F2A : F1A) == 1) return iv >= 64 ? "ON" : "OFF";
         if (type == FX_COMP && p - (slot ? F2A : F1A) == 4) { static const char* r[8] = {"1.5","2","3","4","6","8","16","20"}; return r[juce::jlimit(0, 7, iv / 16)]; }
+        const int kx = p - (slot ? F2A : F1A);
+        if (type == FX_PULSE) {
+            if (kx == 4) { static const char* m[3] = {"NOTE","SEQ+NOTE","SEQ+FREE"}; return m[juce::jlimit(0, 2, iv / 43)]; }
+            if (kx == 5) return kPulsePatNames[juce::jlimit(0, 11, (int)(v / 127.0f * 11.0f + 0.5f))];
+            if (kx == 6) return juce::String(juce::jlimit(1, 16, iv)) + " steps";
+            if (kx == 7) { static const char* m[5] = {"1/4x","1/2x","1x","2x","4x"}; return m[juce::jlimit(0, 4, iv / 26)]; }
+        }
+        if (type == FX_FOLDER && kx == 6) { static const char* m[8] = {"LP4","LP2","BP2","HP2","LP NOTCH","NOTCH 1","NOTCH 2","OFF"}; return m[juce::jlimit(0, 7, iv / 16)]; }
+        if (type == FX_TRANS && kx == 2) return iv >= 64 ? "POST" : "PRE";
+        if (type == FX_TRANS && kx == 3 && iv <= 0) return "OFF";
+        if (type == FX_CHRONO && kx == 0) { const int st = juce::jlimit(-24, 24, iv - 64); return (st > 0 ? "+" : "") + juce::String(st) + " st"; }
+        if (type == FX_WARPER && kx == 2 && iv <= 0) return "OFF";
+        if (type == FX_WARBLE && kx == 0 && iv <= 0) return "RAND";
+        if ((type == FX_DAISY && kx == 1) || (type == FX_DELAY && kx == 0)) { const int t128 = std::max(1, iv); return t128 % 32 == 0 ? juce::String(t128 / 32) + "/4" : t128 % 8 == 0 ? juce::String(t128 / 8) + "/16" : juce::String(t128) + "/128"; }
     }
     return kParams[p].discrete ? juce::String(iv) : juce::String(v, std::fabs(v) < 10 ? 2 : 1);
 }
@@ -400,9 +422,22 @@ void DigivertEditor::refreshKnobs() {
             k.name = kFx[type].knob[idx]; if (k.name.isEmpty()) { k.set = nullptr; k.setTooltip({}); k.repaint(); continue; }
             tip = juce::String(kFx[type].name) + ": " + kFx[type].help;
         }
-        if (p == FX1T || p == FX2T) tip = "Pick the insert effect. Its knobs are on the FX 1 / FX 2 pages.";
-        k.setTooltip(tip + (stepSel >= 0 ? "\n(Step selected: turning this sets a lock for that step. Right-click clears it.)" : ""));
+        k.get = [this, i] { const int pid = knobParam(i); return pid < 0 ? 0.0f : paramValue(pid); };
+        k.fmt = [this, i](float v) { return fmtParam(knobParam(i), v); };
         k.set = [this, i](float v) { const int pp = knobParam(i); if (pp >= 0) setParamValue(pp, v); };
+        if (kindOf(track) == TK_SEND && (p == SND2 || p == SND3)) { k.name = p == SND2 ? "> SEND B" : "> SEND C";
+            tip = "Feeds this send effect's output into send " + juce::String(p == SND2 ? "B (track 14)" : "C (track 15)") + ", like the Digitakt II's chorus > delay > reverb chain. Sends only feed the ones after them, so there are no loops."; }
+        if (p == FX1T || p == FX2T) {
+            tip = "Pick the effect. Its knobs are on the FX 1 / FX 2 pages. Only the effects the hardware allows in this spot are listed, in its order. Picking one loads its starting settings.";
+            const int bit = kindOf(track) == TK_AUDIO ? FXL_TRACK : kindOf(track) == TK_BUS ? FXL_BUS : kindOf(track) == TK_SEND ? FXL_SEND : FXL_MIX;
+            auto list = std::make_shared<std::vector<int>>(); for (int m = 0; m < FX_COUNT; ++m) if (kFxWhere[kFxMenu[m]] & bit) list->push_back(kFxMenu[m]);
+            const int cur = (int)paramValue(p); if (std::find(list->begin(), list->end(), cur) == list->end()) list->push_back(cur);   // old projects keep their choice
+            k.lo = 0; k.hi = (float)(list->size() - 1); k.discrete = true; k.def = 0;
+            k.get = [this, i, list] { const int pid = knobParam(i); const int ty = pid < 0 ? 0 : (int)paramValue(pid); auto it = std::find(list->begin(), list->end(), ty); return it == list->end() ? 0.0f : (float)(it - list->begin()); };
+            k.fmt = [list](float v) { return juce::String(kFx[(*list)[(size_t)juce::jlimit(0, (int)list->size() - 1, (int)std::lround(v))]].name); };
+            k.set = [this, i, list](float v) { const int pp = knobParam(i); if (pp >= 0) pickFx(pp, (*list)[(size_t)juce::jlimit(0, (int)list->size() - 1, (int)std::lround(v))]); };
+        }
+        k.setTooltip(tip + (stepSel >= 0 ? "\n(Step selected: turning this sets a lock for that step. Right-click clears it.)" : ""));
         if (isSubParam(p)) k.def = kParams[p].def;
         k.repaint();
     }

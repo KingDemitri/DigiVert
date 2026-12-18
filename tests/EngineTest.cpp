@@ -1,3 +1,5 @@
+#include <string>
+#include <memory>
 // Headless engine test: renders the starter pattern, checks levels/NaN, and measures worst-case CPU.
 #include "Kit.h"
 #include <chrono>
@@ -320,6 +322,92 @@ int main() {
             std::printf("worst case %s, unison %d, 64 voices + FX: %.1f%% of one core\n", kMachNames[mach], uni, secs / 2.0 * 100.0); return secs / 2.0;
         };
         measure(M_GRAINER, 1); measure(M_WAVEFINDER, 1); measure(M_WAVEFINDER, 8); measure(M_WAVESWARMER, 1); measure(M_WAVESWARMER, 4); measure(M_WAVESWARMER, 8);
+    }
+    // ---------------- stage 4: Digitakt send chain + master overdrive ----------------
+    {
+        auto& E = *eng; for (int t = 0; t < NUM_TRACKS; ++t) freshTrack(E, t); E.setTrackSample(0, makeKitSample(5, sr));
+        E.base[0][ROUT].store(6); E.base[0][SND1].store(127);                       // track 1 -> OUT 3 directly, and to send A
+        for (int t = 12; t < 15; ++t) E.base[t][FX1T].store(FX_BYPASS);
+        E.base[12][ROUT].store(5); E.base[12][SND3].store(127);                      // send A -> OUT 2 directly, and into send C
+        E.base[13][ROUT].store(5);
+        E.noteOn(0, 60, 1, -1, false); auto c = renderSolo(E, sr, 0.5); float pk = 0; for (float x : c.L) pk = std::max(pk, std::fabs(x));
+        std::printf("  send A > send C on the mix: %.3f\n", pk); CHECK(pk > 0.01f, "send A feeds send C (Digitakt chorus > reverb chain)");
+        E.allOff(); renderSolo(E, sr, 0.2); E.base[12][SND3].store(0); E.base[14][SND1].store(127); E.base[14][ROUT].store(0);
+        E.noteOn(0, 60, 1, -1, false); c = renderSolo(E, sr, 0.5); pk = 0; bool fin = true; for (float x : c.L) { pk = std::max(pk, std::fabs(x)); if (!(std::fabs(x) < 8)) fin = false; }
+        CHECK(fin && pk < 1e-4f, "a send can't feed an earlier send (no loops)");
+        // master overdrive: changes the sound, stays finite and near the clean level
+        for (int t = 0; t < NUM_TRACKS; ++t) freshTrack(E, t); E.setTrackSample(0, makeKitSample(5, sr));
+        E.noteOn(0, 60, 1, -1, false); auto cl = renderSolo(E, sr, 0.5); E.allOff(); renderSolo(E, sr, 0.3);
+        E.base[15][MOVD].store(127); E.noteOn(0, 60, 1, -1, false); auto dr = renderSolo(E, sr, 0.5);
+        double a = 0, b2 = 0, d = 0; fin = true; for (size_t k = 0; k < std::min(cl.L.size(), dr.L.size()); ++k) { a += cl.L[k] * cl.L[k]; b2 += dr.L[k] * dr.L[k]; d += (cl.L[k] - dr.L[k]) * (cl.L[k] - dr.L[k]); if (!(std::fabs(dr.L[k]) < 4)) fin = false; }
+        std::printf("  master overdrive: level %.2f dB, difference %.1f dB\n", 10 * std::log10(b2 / a), 10 * std::log10(d / a));
+        CHECK(fin && std::fabs(10 * std::log10(b2 / a)) < 9 && 10 * std::log10(d / a) > -20, "master overdrive changes the sound and stays in a sensible level range");
+        for (int t = 0; t < NUM_TRACKS; ++t) freshTrack(E, t); for (int t = 0; t < 8; ++t) E.setTrackSample(t, makeKitSample(t, sr));
+    }
+    // ---------------- stage 4: FX library ----------------
+    {
+        const float fsr = 48000; const int B = 256;
+        auto runFx = [&](int type, const float* kn, std::vector<float>& L, std::vector<float>& R, bool send, FxCtx c, int trigEvery = 0) {
+            auto slot = std::make_unique<FxSlot>(); slot->prepare(fsr, 2.0f);
+            for (size_t o = 0; o < L.size(); o += B) { const int m = (int)std::min<size_t>(B, L.size() - o);
+                c.noteTrig = trigEvery > 0 && (o / B) % (size_t)trigEvery == 0; c.gate = true;
+                slot->process(type, kn, L.data() + o, R.data() + o, m, c, send); }
+        };
+        auto tone = [&](double hz, double secs, double amp) { std::vector<float> v((size_t)(secs * fsr)); for (size_t i = 0; i < v.size(); ++i) v[i] = (float)(amp * std::sin(2 * M_PI * hz * (double)i / fsr)); return v; };
+        auto peakHz = [&](const std::vector<float>& v, size_t a, size_t b2, double lo, double hi) { double best = 0, bh = lo; for (double h = lo; h <= hi; h += 1.0) { double re = 0, im = 0;
+            for (size_t i = a; i < b2; ++i) { re += v[i] * std::cos(2 * M_PI * h * (double)i / fsr); im += v[i] * std::sin(2 * M_PI * h * (double)i / fsr); } const double mg = re * re + im * im; if (mg > best) { best = mg; bh = h; } } return bh; };
+        auto rms = [&](const std::vector<float>& v, size_t a, size_t b2) { double e2 = 0; for (size_t i = a; i < b2; ++i) e2 += (double)v[i] * v[i]; return std::sqrt(e2 / (double)std::max<size_t>(1, b2 - a)); };
+        FxCtx c; c.sr = fsr; c.bpm = 120; c.stepsPerSec = 8;
+        // every effect, at its defaults and with all knobs at 0 / 127 / random, on loud noise then silence: finite, bounded
+        Rng rr; bool allFin = true; float worst = 0; int worstType = 0;
+        for (int type = 1; type < FX_COUNT; ++type) for (int mode = 0; mode < 4; ++mode) {
+            float kn[8]; for (int k = 0; k < 8; ++k) kn[k] = mode == 0 ? kFx[type].def[k] : mode == 1 ? 0.0f : mode == 2 ? 127.0f : std::floor(rr.next() * 128.0f);
+            if (type == FX_PULSE && mode != 0) kn[6] = std::max(1.0f, kn[6]);
+            std::vector<float> L((size_t)(3 * fsr)), R(L.size());
+            for (size_t i = 0; i < (size_t)fsr; ++i) { L[i] = rr.bi() * 0.9f; R[i] = rr.bi() * 0.9f; }
+            runFx(type, kn, L, R, false, c, 40);
+            for (size_t i = 0; i < L.size(); ++i) { if (!(std::fabs(L[i]) < 50 && std::fabs(R[i]) < 50)) allFin = false; const float a = std::max(std::fabs(L[i]), std::fabs(R[i])); if (a > worst) { worst = a; worstType = type; } }
+        }
+        std::printf("  FX library loudest peak %.2f (%s)\n", worst, kFx[worstType].name);
+        CHECK(allFin && worst < 40.0f, "every FX stays finite and bounded at defaults and extreme settings (EQs at +18 dB on every band are the loudest)");
+        // neutral EQs pass the signal unchanged in level
+        { float kn[8]; for (int k = 0; k < 8; ++k) kn[k] = kFx[FX_CHEQ].def[k]; auto L = tone(1000, 1, 0.5), R = L; runFx(FX_CHEQ, kn, L, R, false, c);
+          const double r0 = rms(L, 24000, 48000); std::printf("  channel EQ flat: %.3f\n", r0 / (0.5 / std::sqrt(2.0))); CHECK(std::fabs(r0 / (0.5 / std::sqrt(2.0)) - 1) < 0.05, "channel EQ at defaults is flat"); }
+        { float kn[8]; for (int k = 0; k < 8; ++k) kn[k] = kFx[FX_PEQ].def[k]; auto L = tone(1000, 1, 0.5), R = L; runFx(FX_PEQ, kn, L, R, false, c);
+          CHECK(std::fabs(rms(L, 24000, 48000) / (0.5 / std::sqrt(2.0)) - 1) < 0.05, "parametric EQ at defaults is flat"); }
+        { float kn[8]; for (int k = 0; k < 8; ++k) kn[k] = kFx[FX_FBANK].def[k]; double lo = 9, hi = 0;
+          for (double hz : {100.0, 400.0, 1500.0, 6000.0}) { auto L = tone(hz, 1, 0.5), R = L; runFx(FX_FBANK, kn, L, R, false, c); const double g = rms(L, 24000, 48000) / (0.5 / std::sqrt(2.0)); lo = std::min(lo, g); hi = std::max(hi, g); }
+          std::printf("  filterbank at 64: gain %.2f .. %.2f\n", lo, hi); CHECK(lo > 0.4 && hi < 2.0, "filterbank at 64 is roughly flat (within about 6 dB)"); }
+        // frequency warper shifts a 1 kHz tone up by SHFT
+        { float kn[8] = {0, 0, 0, 0, 96, 64, 0, 127}; auto L = tone(1000, 1, 0.5), R = L; runFx(FX_WARPER, kn, L, R, false, c);
+          const double expect = 1000 + 2000.0 * (32.0 / 64) * (32.0 / 64); const double f = peakHz(L, 12000, 36000, 1100, 1900);
+          std::printf("  warper 1 kHz -> %.0f Hz (expect %.0f)\n", f, expect); CHECK(std::fabs(f - expect) < 6, "frequency warper shifts by the set amount"); }
+        // chrono pitch +12 doubles the pitch
+        { float kn[8] = {76, 64, 0, 0, 0, 127, 32, 127}; auto L = tone(300, 1.5, 0.5), R = L; runFx(FX_CHRONO, kn, L, R, false, c);
+          const double f = peakHz(L, 24000, 60000, 400, 800); std::printf("  chrono pitch +12 on 300 Hz: %.0f Hz\n", f); CHECK(std::fabs(f - 600) < 4, "chrono pitch +12 semitones doubles the pitch"); }
+        // pulse gate 1/8 pattern opens and closes 4 times per beat at 120 BPM (8 steps/s, every other step)
+        { float kn[8] = {0, 40, 0, 127, 0, 1, 16, 52}; for (int k = 0; k < 8; ++k) { (void)k; } kn[5] = 127.0f / 11.0f * 1.0f;
+          auto L = tone(200, 2, 0.5), R = L; runFx(FX_PULSE, kn, L, R, false, c, 1000000);
+          int opens = 0; bool on = false; for (size_t i = 0; i < L.size(); i += 96) { double e2 = 0; for (size_t k = 0; k < 96 && i + k < L.size(); ++k) e2 += std::fabs(L[i + k]); const bool now = e2 / 96 > 0.1; if (now && !on) ++opens; on = now; }
+          std::printf("  pulse gate opens in 2 s: %d\n", opens); CHECK(opens >= 7 && opens <= 9, "pulse gate 1/8 pattern gates 4 times per second at 120 BPM"); }
+        // transient ctrl at centre leaves the level alone; ATK up makes a drum hit's start louder
+        { float kn[8]; for (int k = 0; k < 8; ++k) kn[k] = kFx[FX_TRANS].def[k]; auto L = tone(150, 1, 0.5), R = L; runFx(FX_TRANS, kn, L, R, false, c);
+          CHECK(std::fabs(rms(L, 24000, 48000) / (0.5 / std::sqrt(2.0)) - 1) < 0.05, "transient ctrl at centre leaves the level alone");
+          std::vector<float> H((size_t)fsr); for (size_t i = 0; i < H.size(); ++i) H[i] = (float)(0.5 * std::sin(2 * M_PI * 100 * (double)i / fsr) * std::exp(-(double)i / (0.15 * fsr)));
+          auto H0 = H, Hr = H, H2 = H, Hr2 = H; float k2[8]; for (int k = 0; k < 8; ++k) k2[k] = kn[k]; k2[0] = 127; runFx(FX_TRANS, k2, H2, Hr2, false, c);
+          std::printf("  transient ATK+: first 5 ms %.3f -> %.3f\n", rms(H0, 0, 240), rms(H2, 0, 240)); CHECK(rms(H2, 0, 240) > rms(H0, 0, 240) * 1.3, "transient ctrl ATK boosts the attack"); }
+        // reverbs and delays ring out, then decay to silence
+        for (int type : {FX_RUMSK, FX_STEEL, FX_DAISY}) { float kn[8]; for (int k = 0; k < 8; ++k) kn[k] = kFx[type].def[k];
+            std::vector<float> L((size_t)(12 * fsr)), R(L.size()); for (size_t i = 0; i < 2400; ++i) L[i] = R[i] = rr.bi() * 0.8f;
+            runFx(type, kn, L, R, true, c); const double tail = rms(L, (size_t)(0.3 * fsr), (size_t)(0.8 * fsr)), end = rms(L, (size_t)(11 * fsr), (size_t)(12 * fsr));
+            std::printf("  %s tail %.4f, after 11 s %.6f\n", kFx[type].name, tail, end); CHECK(tail > 0.001 && end < 1e-4, (std::string(kFx[type].name) + " rings out and then fades to silence").c_str()); }
+        // infinite flanger and phaser change the sound but stay near the input level
+        for (int type : {FX_FLANGER, FX_PHASE98, FX_WARBLE, FX_DIRT, FX_FOLDER, FX_MMF}) { float kn[8]; for (int k = 0; k < 8; ++k) kn[k] = kFx[type].def[k];
+            std::vector<float> L((size_t)(2 * fsr)), R(L.size()); for (size_t i = 0; i < L.size(); ++i) L[i] = R[i] = rr.bi() * 0.3f; auto I = L;
+            runFx(type, kn, L, R, false, c, 40); const double g = rms(L, 24000, 96000) / rms(I, 24000, 96000);
+            std::printf("  %s level x%.2f\n", kFx[type].name, g); CHECK(g > 0.15 && g < 4.0, (std::string(kFx[type].name) + " at defaults keeps a sensible level").c_str()); }
+        // every menu entry is a real FX and appears once; every location has bypass
+        { bool seen[FX_COUNT] = {}; bool okm = true; for (int k = 0; k < FX_COUNT; ++k) { if (seen[kFxMenu[k]]) okm = false; seen[kFxMenu[k]] = true; } CHECK(okm && (kFxWhere[FX_BYPASS] == 15), "FX menu lists every effect once"); }
     }
     return fails ? 1 : 0;
 }

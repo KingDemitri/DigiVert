@@ -35,6 +35,8 @@ enum P : int {
     O2DT, O2LV, O2PS, WT2, O2SP, O2AL, O2AP, O2AN,                           // Wavefinder osc 2
     WMIX, WDTN, MOCT, WRTG, AMIX, ADTN, NLEV, NCOL, PHAS, NMOD,              // Waveswarmer
     UNI, UDTN, USPR, OPHS,                                                   // unison + osc phase (TRACK SETUP)
+    // stage 4 (appended)
+    MOVD,                                                                    // master overdrive (mix track, Digitakt II)
     NUM_P
 };
 
@@ -90,8 +92,8 @@ inline const ParamDef kParams[NUM_P] = {
     {"rout","ROUT",0,11,0,PG_FX,true,"Where this track goes: MIX, BUS 1-4, or a separate plugin output (OUT 2-8) for its own FL mixer insert. Can be locked per step."},
     {"br","BR",0,127,0,PG_FX,false,"Bit reduction (Digitakt): 16 bits down to 1."},
     {"srr","SRR",0,127,0,PG_FX,false,"Sample rate reduction (Digitakt)."},
-    {"fx1t","FX1",0,7,0,PG_FX,true,"Insert effect 1."},
-    {"fx2t","FX2",0,7,0,PG_FX,true,"Insert effect 2."},
+    {"fx1t","FX1",0,23,0,PG_FX,true,"Insert effect 1."},
+    {"fx2t","FX2",0,23,0,PG_FX,true,"Insert effect 2."},
     {"f1a","A",0,127,64,PG_FX,false,""},{"f1b","B",0,127,64,PG_FX,false,""},{"f1c","C",0,127,64,PG_FX,false,""},{"f1d","D",0,127,64,PG_FX,false,""},
     {"f1e","E",0,127,64,PG_FX,false,""},{"f1f","F",0,127,64,PG_FX,false,""},{"f1g","G",0,127,64,PG_FX,false,""},{"f1h","H",0,127,64,PG_FX,false,""},
     {"f2a","A",0,127,64,PG_FX,false,""},{"f2b","B",0,127,64,PG_FX,false,""},{"f2c","C",0,127,64,PG_FX,false,""},{"f2d","D",0,127,64,PG_FX,false,""},
@@ -193,6 +195,7 @@ inline const ParamDef kParams[NUM_P] = {
     {"udtn","U.DTUN",0,127,20,PG_SETUP,false,"How much the unison voices are detuned from each other (up to half a semitone either way)."},
     {"uspr","U.SPRD",0,127,64,PG_SETUP,false,"How far the unison voices are spread across the stereo field."},
     {"ophs","OSC PH",0,1,0,PG_SETUP,true,"Wavefinder oscillator phase. RESET: the waveform starts from the same point on every note (consistent attack). RAND: it starts at a random point, so repeated notes vary slightly."},
+    {"movd","MOVD",0,127,0,PG_FX,false,"Master overdrive (Digitakt II): drives the whole mix after the mix track's effect. 0 = off. Low values add warmth, high values crunch."},
 };
 
 // UI pages: each subpage = 8 knobs A..H (-1 = empty)
@@ -210,19 +213,50 @@ inline const SubPage kPages[][3] = {
 };
 
 // ---- insert / send FX machines (stage 1 set; the full Tonverk library lands in stage 4)
-enum FxType { FX_BYPASS, FX_CHORUS, FX_DELAY, FX_REVERB, FX_LPF, FX_DEGRADE, FX_COMP, FX_COMB, FX_COUNT };
-struct FxDef { const char* name; const char* knob[8]; const char* help; };
+// Append only: saved projects store the index.
+enum FxType { FX_BYPASS, FX_CHORUS, FX_DELAY, FX_REVERB, FX_LPF, FX_DEGRADE, FX_COMP, FX_COMB,
+              FX_CHEQ, FX_CHRONO, FX_DAISY, FX_DIRT, FX_FOLDER, FX_FBANK, FX_WARPER, FX_FLANGER, FX_MMF, FX_PEQ, FX_PHASE98,
+              FX_PULSE, FX_RUMSK, FX_STEEL, FX_TRANS, FX_WARBLE, FX_COUNT };
+struct FxDef { const char* name; const char* knob[8]; const char* help; float def[8]; };
+// Where each effect can go (Tonverk manual, appendix A.3): bit 0 audio-track insert, 1 bus insert, 2 send, 3 mix.
+enum { FXL_TRACK = 1, FXL_BUS = 2, FXL_SEND = 4, FXL_MIX = 8 };
+inline const int kFxWhere[FX_COUNT] = {
+    15, 15, 1|2|4|8, 2|4|8, 1|2|8, 1|2|8, 15, 1|2|8,
+    1|2|8, 1|2|8, 15, 1|2|8, 15, 1|2|8, 1|2|8, 1|2|8, 8, 1|2|8, 1|2|8,
+    15, 4, 2|4|8, 15, 2|8 };
+// Menu order (alphabetical, as on the hardware); the stored value stays the enum index.
+inline const int kFxMenu[FX_COUNT] = { FX_BYPASS, FX_CHEQ, FX_CHRONO, FX_COMB, FX_COMP, FX_DAISY, FX_DEGRADE, FX_DIRT, FX_FOLDER, FX_FBANK,
+    FX_WARPER, FX_FLANGER, FX_LPF, FX_MMF, FX_CHORUS, FX_PEQ, FX_PHASE98, FX_PULSE, FX_RUMSK, FX_DELAY, FX_STEEL, FX_REVERB, FX_TRANS, FX_WARBLE };
+inline const char* kPulsePatNames[12] = {"1/4","1/8","OFFBEAT","3-3-2","GALLOP","SYNCO","DOTTED","2+1","TRANCE 1","TRANCE 2","BROKEN","RANDOM"};
+inline const uint16_t kPulsePats[11] = {0x1111, 0x5555, 0x4444, 0x2492, 0x3333, 0x5A5A, 0x9249, 0x6DB6, 0xEEEE, 0xDBDB, 0xB5AD};
 inline const FxDef kFx[FX_COUNT] = {
-    {"BYPASS", {"","","","","","","",""}, "No effect."},
-    {"PANORAMIC CHORUS", {"DEP","SPD","HPF","WDTH","","","","MIX"}, "Widens and moves the sound. DEP depth, SPD speed, HPF keeps lows out, WDTH stereo width."},
-    {"SATURATOR DELAY", {"TIME","X","WID","FDBK","HPF","LPF","","MIX"}, "Tempo delay. TIME in 128ths (32 = quarter), X ping-pong (right half = on), WID stereo, FDBK repeats (high = swelling)."},
-    {"SUPERVOID REVERB", {"PRE","DEC","FREQ","GAIN","HPF","LPF","","MIX"}, "Reverb. PRE pre-delay, DEC length (127 = infinite), FREQ+GAIN darken the tail, HPF/LPF filter what goes in."},
-    {"LOW-PASS FILTER", {"SPD","DEP","SPH","LAG","FREQ","RESO","SPRD",""}, "24 dB low-pass with its own tempo LFO. SPD in steps, LAG offsets left/right, SPRD splits the cutoff."},
-    {"DEGRADER", {"BR","OVER","SRR","DROP","RATE","DEP","FREZ","F.TIM"}, "Lo-fi: bits, overdrive, rate reduction, random dropouts, ring mod (RATE/DEP), random stutters (FREZ, length F.TIM)."},
-    {"COMPRESSOR", {"THR","ATK","REL","MUP","RAT","","SCF","MIX"}, "Compressor. RAT steps through 1.5 to 20. SCF filters what it listens to (left low-pass = pumping, right high-pass = less pumping). MIX = parallel."},
-    {"COMB +/- FILTER", {"SPD","DEP","SPH","DTUN","FREQ","FDBK","LPF","MIX"}, "Tuned metallic resonance. FDBK right = string-like, left = hollow. Can get loud."},
+    {"BYPASS", {"","","","","","","",""}, "No effect.", {0,0,0,0,0,0,0,0}},
+    {"PANORAMIC CHORUS", {"DEP","SPD","HPF","WDTH","","","","MIX"}, "Widens and moves the sound. DEP depth, SPD speed, HPF keeps lows out, WDTH stereo width.", {70,30,20,100,0,0,0,64}},
+    {"SATURATOR DELAY", {"TIME","X","WID","FDBK","HPF","LPF","","MIX"}, "Tempo delay. TIME in 128ths (32 = quarter), X ping-pong (right half = on), WID stereo, FDBK repeats (high = swelling).", {16,0,64,50,20,110,0,64}},
+    {"SUPERVOID REVERB", {"PRE","DEC","FREQ","GAIN","HPF","LPF","","MIX"}, "Reverb. PRE pre-delay, DEC length (127 = infinite), FREQ+GAIN darken the tail, HPF/LPF filter what goes in.", {10,80,90,90,20,110,0,64}},
+    {"LOW-PASS FILTER", {"SPD","DEP","SPH","LAG","FREQ","RESO","SPRD",""}, "24 dB low-pass with its own tempo LFO. SPD in steps, LAG offsets left/right, SPRD splits the cutoff.", {64,64,0,0,90,30,64,0}},
+    {"DEGRADER", {"BR","OVER","SRR","DROP","RATE","DEP","FREZ","F.TIM"}, "Lo-fi: bits, overdrive, rate reduction, random dropouts, ring mod (RATE/DEP), random stutters (FREZ, length F.TIM).", {0,0,0,0,40,0,0,32}},
+    {"COMPRESSOR", {"THR","ATK","REL","MUP","RAT","","SCF","MIX"}, "Compressor. RAT steps through 1.5 to 20. SCF filters what it listens to (left low-pass = pumping, right high-pass = less pumping). MIX = parallel.", {90,20,60,0,48,0,64,127}},
+    {"COMB +/- FILTER", {"SPD","DEP","SPH","DTUN","FREQ","FDBK","LPF","MIX"}, "Tuned metallic resonance. FDBK right = string-like, left = hollow. Can get loud.", {64,0,0,64,64,90,100,64}},
+    {"CHANNEL EQ", {"GAIN1","GAIN2","GAIN3","HPF","FRQ1","FRQ2","FRQ3","LPF"}, "EQ in the order high-pass > low shelf > mid band > high shelf > low-pass. GAIN1-3 boost or cut (centre = flat) at FRQ1-3.", {64,64,64,0,40,70,100,127}},
+    {"CHRONO PITCH", {"TUNE","WIN","FDBK","DEP","HPF","LPF","SPD","MIX"}, "Grain pitch shifter. TUNE in semitones (plus/minus 2 octaves, centre = none), WIN grain size (small = grainy), FDBK feeds the shifted sound back in (rising or falling cascades), DEP and SPD add LFO wobble, HPF/LPF filter the wet sound.", {64,64,0,0,0,127,32,64}},
+    {"DAISY DELAY", {"DRV","TIME","FDBK","WDTH","MOD","SKEW","FILT","MIX"}, "Stereo delay that evolves. DRV saturates the input, TIME in 128ths (32 = quarter), WDTH spreads input and repeats across the stereo field, MOD wobbles the time, SKEW makes left and right repeat at different rhythms, FILT darkens (left) or thins (right) the repeats.", {0,24,60,90,10,64,64,64}},
+    {"DIRTSHAPER", {"DRV","RECT","HPF","LPF","NOIS","N.FRQ","N.RES","MIX"}, "Distortion and grit. RECT blends in a rectified (octave-up, buzzy) version. HPF: left cuts lows before the drive, right after. NOIS ring-modulates noise with the distortion (N.FRQ/N.RES filter that noise).", {40,0,64,127,0,64,0,127}},
+    {"FILTER FOLDER", {"IN","HP","FOLD","OUT","FREQ","RESO","TYPE","DIST"}, "Input > high-pass > wavefolder > multimode filter > distortion > output. FOLD adds overtones by folding the wave back on itself. TYPE: LP4, LP2, BP2, HP2, LP-notch, notch 1, notch 2, off.", {64,0,20,64,127,0,0,0}},
+    {"FILTERBANK", {"A","B","C","D","E","F","G","H"}, "Eight fixed bands: A low-pass 90 Hz, B-G band-pass 122 Hz to 2.7 kHz, H high-pass 4 kHz. Each knob is that band's level (64 = about flat).", {64,64,64,64,64,64,64,64}},
+    {"FREQUENCY WARPER", {"SPD","DEP","SPH","LAG","SHFT","SPRD","SBND","MIX"}, "Frequency shifter (inharmonic, metallic, barber-pole). SHFT how far (centre = none), SPRD offsets left/right, SBND blends to the opposite sideband, SPD/DEP/SPH/LAG drive a built-in LFO.", {32,0,0,0,70,64,0,127}},
+    {"INFINITE FLANGER", {"SPD","DEP","TUNE","FDBK","LPF","","",""}, "Flanger that seems to rise (SPD right) or fall (SPD left) forever. DEP intensity, TUNE lowers the delay from flanging to comb to audible echo, FDBK and LPF shape the feedback.", {80,90,0,64,100,0,0,0}},
+    {"MULTIMODE FILTER", {"ATK","DEC","SUS","REL","FREQ","RESO","TYPE","ENV"}, "Filter that morphs low-pass > band-pass > high-pass (TYPE), with its own envelope (ATK DEC SUS REL, amount ENV, centre = none) triggered by the track's notes.", {0,64,0,40,80,20,0,64}},
+    {"PARAMETRIC EQ", {"GAIN1","GAIN2","GAIN3","Q3","FRQ1","FRQ2","FRQ3","Q2"}, "Low shelf (GAIN1/FRQ1) plus two bands with adjustable width (Q2, Q3). Gains: centre = flat.", {64,64,64,40,40,70,100,40}},
+    {"PHASE 98", {"SPD","DEP","SHP","LAG","FREQ","FDBK","STG","MIX"}, "Phaser that blends 4-stage and 6-stage (STG). SHP morphs the LFO from falling ramp to triangle to rising ramp, LAG offsets left/right.", {32,64,64,20,64,60,64,127}},
+    {"PULSE GATE", {"ATK","GATE","REL","DEPTH","START","PATT","LEN","SPEED"}, "Trance-style rhythmic gate. PATT picks the gate pattern (RANDOM makes a new one each cycle), LEN its length in steps, SPEED how fast it runs against the tempo. ATK/GATE/REL shape each gate, DEPTH how deep it cuts. START: NOTE restarts on each note, SEQ+NOTE also on play, SEQ+FREE on play and pattern loop.", {2,64,10,127,0,1,16,2}},
+    {"RUMSKLANG REVERB", {"PRE","EARLY","DAMP","SIZE","LOWC","HIGHC","",""}, "Big-space reverb for send tracks. EARLY early reflections, DAMP darkens the tail as it fades, SIZE length (about 0.4 to 20 seconds), LOWC/HIGHC filter the reverb.", {10,40,50,64,20,110,0,0}},
+    {"STEEL BOX REVERB", {"PRE","FDBK","BRIT","SIZE","LOWC","DIFF","WDTH","MIX"}, "Character reverb in the style of early digital and 90s plate reverbs, with deliberately wide ranges. FDBK decay, BRIT brightness, DIFF smears the input, WDTH stereo width.", {0,80,80,64,10,90,100,64}},
+    {"TRANSIENT CTRL", {"ATK","SUS","POS","GATE","BAND","SENS","GAIN","MIX"}, "Shapes punch (ATK) and body (SUS), centre = unchanged. GATE noise gate threshold (0 = off), POS puts it before or after the mix. BAND makes detection listen to lows (left) or highs (right). SENS how strongly it reacts.", {64,64,0,0,64,64,64,127}},
+    {"WARBLE", {"SPD","DEP","BASE","WDTH","N.LEV","N.HPF","S.WDTH","MIX"}, "Worn tape: pitch warble (SPD, 0 = random; DEP), band-limited tone (BASE and WDTH set the band), hiss (N.LEV, not affected by MIX; N.HPF), S.WDTH spreads the warble across stereo.", {40,30,10,100,0,64,40,127}},
 };
 
+static_assert(FX_COUNT == 24, "append new FX at the end and update fx1t/fx2t ranges");
 inline const char* kRouteNames[12] = {"MIX","BUS 1","BUS 2","BUS 3","BUS 4","OUT 2","OUT 3","OUT 4","OUT 5","OUT 6","OUT 7","OUT 8"};
 inline const char* kPlayNames[4] = {"FWD","REV","FWD LOOP","REV LOOP"};
 inline const char* kWaveNames[7] = {"TRI","SINE","SQR","SAW","EXP","RAMP","RND"};
