@@ -42,7 +42,6 @@ private:
     void stepClicked(int s, const juce::MouseEvent&);
     juce::String fmtParam(int p, float v) const;
     juce::Rectangle<int> trackRect(int t) const, stepRect(int s) const, pageTabRect(int i) const, subTabRect(int i) const, seqPageRect(int i) const;
-    int numSub() const;
     void toggleHelp();
     void loadSampleDialog();
     int knobParam(int i) const;
@@ -65,7 +64,14 @@ private:
     void makeSliceGrid(); void sliceLocks(bool random);
     void loadInstrumentDialog();
     void rrMenu();
-    bool waveVisible() const { return page == 1 && sub == 1 && track < 8; }
+    bool waveVisible() const { return page == 1 && track < 8 && sub == waveSub(); }
+  public:
+    const char* subTitle(int i) const;          // sub-page titles depend on the track's machine
+    int numSub() const;
+    int waveSub() const { return numSub() - 1; }
+  private:
+    void loadWtDialog(int osc, bool generate);
+    juce::Rectangle<int> wtPanelRect(int osc) const;
     int currentSlot();
     juce::String waveInfo();
     // waveform cache
@@ -78,7 +84,7 @@ private:
     std::unique_ptr<juce::TooltipWindow> tips;
     juce::TextButton help{"?"}, loadBtn{"LOAD SAMPLE"}, kitBtn{"KIT SOUND"}, fillBtn{"FILL"}, lenDown{"-"}, lenUp{"+"}, spdBtn{"1X"}, clearLocks{"CLEAR LOCKS"}, kindBtn{"NOTE TRIG"};
     juce::TextButton machBtn{"MACHINE"}, cntDown{"-"}, cntUp{"+"}, transBtn{"TRANSIENTS"}, gridBtn{"MAKE SLICE GRID"}, linBtn{"LINEAR LOCKS"}, rndBtn{"RANDOM LOCKS"},
-        instBtn{"LOAD INSTRUMENT"}, rrBtn{"ROUND ROBIN"}, subBtns[9];
+        instBtn{"LOAD INSTRUMENT"}, rrBtn{"ROUND ROBIN"}, subBtns[9], wtLoad[2], wtMake[2];
     UndoArrow undoBtn{false}, redoBtn{true};
     Knob knobs[8], stepKnobs[9], swing;
     std::unique_ptr<juce::FileChooser> chooser;

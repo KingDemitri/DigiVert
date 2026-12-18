@@ -68,7 +68,11 @@ DigivertEditor::DigivertEditor(DigivertProcessor& p) : AudioProcessorEditor(p), 
     for (auto& k : knobs) content.addAndMakeVisible(k);
     for (auto& k : stepKnobs) content.addChildComponent(k);
     content.addAndMakeVisible(swing);
-    for (auto* b : {&machBtn, &cntDown, &cntUp, &transBtn, &gridBtn, &linBtn, &rndBtn, &instBtn, &rrBtn}) content.addChildComponent(b);
+    for (auto* b : {&machBtn, &cntDown, &cntUp, &transBtn, &gridBtn, &linBtn, &rndBtn, &instBtn, &rrBtn, &wtLoad[0], &wtLoad[1], &wtMake[0], &wtMake[1]}) content.addChildComponent(b);
+    for (int o = 0; o < 2; ++o) {
+        wtLoad[o].onClick = [this, o] { loadWtDialog(o, false); };
+        wtMake[o].onClick = [this, o] { loadWtDialog(o, true); };
+    }
     for (int i = 0; i < 9; ++i) { subBtns[i].setButtonText(i == 0 ? juce::String("SUPER") : juce::String(i)); subBtns[i].setClickingTogglesState(false); content.addChildComponent(subBtns[i]);
         subBtns[i].onClick = [this, i] { setSubSel(i - 1); };
         subBtns[i].setTooltip(i == 0 ? "SUPER track: the lane and settings shared by all 8 subtracks (insert FX, track routing and level). Its trigs only change settings; they don't play."
@@ -192,7 +196,16 @@ void DigivertEditor::toggleHelp() {
     props.getUserSettings()->setValue("help", help.getToggleState()); props.saveIfNeeded();
 }
 
-int DigivertEditor::numSub() const { int n = 0; for (int i = 0; i < 3; ++i) if (kPages[page][i].title) ++n; return n; }
+const char* DigivertEditor::subTitle(int i) const {
+    if (track < 8 && page == 1) {
+        const int m = machine();
+        static const char* syn[3] = {"SRC 1", "SRC 2", "WAVE"}; static const char* wf[3] = {"OSC 1", "OSC 2", "WAVE"}; static const char* smp[3] = {"SRC", "WAVE", nullptr};
+        const char* const* t = m == M_WAVEFINDER ? wf : srcKnobs2(m) ? syn : smp; return i >= 0 && i < 3 ? t[i] : nullptr;
+    }
+    if (track < 8 && page == 2 && hasMachFilter(machine())) return i == 0 ? "FLTR" : nullptr;
+    return i >= 0 && i < 3 ? kPages[page][i].title : nullptr;
+}
+int DigivertEditor::numSub() const { int n = 0; for (int i = 0; i < 3; ++i) if (subTitle(i)) ++n; return std::max(1, n); }
 int DigivertEditor::knobParam(int i) const {
     const auto kind = kindOf(track);
     if (kind != TK_AUDIO && (page == 1 || page == 2 || page == 3 || page == 0)) { if (page == 0 && i < 4) return kPages[0][0].knob[i]; return -1; }
@@ -203,7 +216,11 @@ int DigivertEditor::knobParam(int i) const {
     if (kind != TK_AUDIO && page == 6) { return i == 6 ? LEVEL : -1; }
     const int s = std::min(sub, numSub() - 1);
     int p = kPages[page][s].knob[i];
-    if (page == 1) p = s == 0 ? srcKnobs(machine())[i] : -1;
+    const int mach = machine();
+    if (page == 1) { const int* k2 = srcKnobs2(mach); p = s == 0 ? srcKnobs(mach)[i] : (s == 1 && k2) ? k2[i] : -1; }
+    if (page == 2 && hasMachFilter(mach)) p = kMachFltKnobs[i];
+    if (p == FSPR && page == 2 && isWtMachine(mach)) return -1;                      // no frequency spread on the wavetable machines
+    if (page == 6 && s == 1) { if (subMode()) return -1; if ((p == UNI || p == UDTN || p == USPR) && !hasUnison(mach)) return -1; if (p == OPHS && mach != M_WAVEFINDER) return -1; }
     if (subMode()) {
         if (page == 4 && s == 2 && i == 3) return subSel >= 0 ? SROUT : ROUT;
         if (page == 6) { static const int m[8] = {CHOKE, -1, -1, OCT, CHAIN, EMODE, LEVEL, VCURV}; p = m[i]; }
@@ -227,7 +244,7 @@ void DigivertEditor::setParamValue(int p, float v) {
     else proc.setParam(track, p, v);
     proc.noteUserActivity();
     if (p == FX1T || p == FX2T || p == SYNC) refreshKnobs();
-    if (p == SLOT || p == GRID || p == STRT || p == ENDP || p == LSTR || p == LEND) content.repaint();
+    if (p == SLOT || p == GRID || p == STRT || p == ENDP || p == LSTR || p == LEND || p == WT1 || p == WT2 || p == O1PS || p == O2PS || p == GPOS) content.repaint();
 }
 
 void DigivertEditor::setMachine(int m) {
@@ -342,7 +359,25 @@ juce::String DigivertEditor::fmtParam(int p, float v) const {
             return juce::String(std::pow(2.0, v / 127.0 * 6.0 - 5.0), 3) + "x"; }
         case SROUT: return kSroutNames[juce::jlimit(0, 3, iv)];
         case CHOKE: return kChokeNames[juce::jlimit(0, 2, iv)];
-        case SLEN: case GRID: return juce::String(iv);
+        case SLEN: case GRID: case GAMT: return juce::String(iv);
+        case GDIR: return juce::String(iv) + "% FWD";
+        case GMOD: return kGmodNames[juce::jlimit(0, 2, iv)];
+        case DENS: { if ((int)std::round(const_cast<DigivertEditor*>(this)->paramValue(GMOD)) == 1) return kGrainDivNames[juce::jlimit(0, 15, (int)std::lround(v / 127.0f * 15.0f))]; return juce::String(iv); }
+        case GSIZ: { const double ms = 10.0 * std::pow(200.0, v / 127.0); return ms >= 1000 ? juce::String(ms / 1000.0, 2) + " s" : juce::String((int)ms) + " ms"; }
+        case SCAN: return juce::String(v / 32.0f, 2) + "x";
+        case MTYP: return kMtypNames[juce::jlimit(0, 7, iv)];
+        case LOG: case HIG: return juce::String(v / 64.0f * 18.0f, 1) + " dB";
+        case LOF: case HIF: { const float hz = knobHz(v); return hz >= 1000 ? juce::String(hz / 1000.0f, 1) + " kHz" : juce::String((int)hz) + " Hz"; }
+        case WT1: case WT2: { if (iv <= 0) return juce::String("OFF"); const auto nm = proc.wtName(iv); return juce::String(iv) + (nm.isEmpty() ? juce::String(": empty") : ": " + nm); }
+        case O1AN: case O2AN: return kAnimNames[juce::jlimit(0, 11, iv)];
+        case O1SP: case O2SP: { const int an = (int)std::round(const_cast<DigivertEditor*>(this)->paramValue(p == O1SP ? O1AN : O2AN));
+            if (an <= 4) { const double sec = 20.0 * std::pow(0.0005, v / 127.0); return sec >= 1 ? juce::String(sec, 2) + " s" : juce::String((int)(sec * 1000)) + " ms"; }
+            return kAnimBeatNames[juce::jlimit(0, 17, (int)std::lround(v / 127.0f * 17.0f))]; }
+        case O2DT: return (v >= 0 ? "+" : "") + juce::String(v, 2) + " st";
+        case MOCT: return iv == 0 ? juce::String("0") : juce::String(iv) + " oct";
+        case WRTG: return kRtrgNames[juce::jlimit(0, 3, iv)];
+        case UNI: return iv <= 1 ? juce::String("OFF") : juce::String(iv) + " voices";
+        case OPHS: return iv ? "RAND" : "RESET";
         default: break;
     }
     if (p >= F1A && p <= F2H) {
@@ -378,15 +413,29 @@ void DigivertEditor::refreshKnobs() {
     for (auto* b : {&cntDown, &cntUp, &transBtn, &gridBtn}) b->setVisible(wv && sliceM);
     linBtn.setVisible(wv && (sliceM || gridM)); rndBtn.setVisible(wv && (sliceM || gridM));
     instBtn.setVisible(wv && instM); rrBtn.setVisible(wv && instM);
+    const bool wtM = isWtMachine(mach);
+    for (int o = 0; o < 2; ++o) {
+        const bool show = wv && wtM && (o == 0 || mach == M_WAVEFINDER);
+        wtLoad[o].setVisible(show); wtMake[o].setVisible(show);
+        const juce::String suffix = mach == M_WAVEFINDER ? " > OSC " + juce::String(o + 1) : juce::String();
+        wtLoad[o].setButtonText("LOAD TABLE" + suffix); wtMake[o].setButtonText("MAKE FROM SAMPLE" + suffix);
+        wtLoad[o].setTooltip("Load a wavetable file (WAV/AIFF/FLAC) into the project's wavetable pool and play it on " + (mach == M_WAVEFINDER ? "oscillator " + juce::String(o + 1) : juce::String("this track"))
+            + ". The file is read as single cycles one after another: 2048 samples each unless the name says otherwise (my-table_wt256.wav = 256). Add r after the number (_wt128r) for a raw, stepped sound. "
+              "Tables with more than 64 waves are thinned to 64. With a step selected it becomes a table lock on that step.");
+        wtMake[o].setTooltip("Make a wavetable from any recording (a note, a vocal, a chord, a sweep): it finds the pitch at 64 points through the sound, cuts one cycle at each and lines them up, "
+                             "so moving POS plays through the recording's changing tone. Unpitched sounds get looped slices instead. Name shown with a ~ in front.");
+    }
     for (int i = 0; i < 9; ++i) { subBtns[i].setVisible(subMode()); subBtns[i].setToggleState(i - 1 == subSel, juce::dontSendNotification);
         subBtns[i].setColour(juce::TextButton::buttonOnColourId, pal::accent); }
-    loadBtn.setButtonText(instM ? (mach == M_SUB && subSel >= 0 ? "LOAD SUB " + juce::String(subSel + 1) : juce::String("LOAD INSTR.")) : juce::String("LOAD SAMPLE"));
+    loadBtn.setButtonText(wtM ? juce::String("LOAD TABLE") : instM ? (mach == M_SUB && subSel >= 0 ? "LOAD SUB " + juce::String(subSel + 1) : juce::String("LOAD INSTR.")) : juce::String("LOAD SAMPLE"));
     loadBtn.setTooltip(instM ? (mach == M_SUB ? "Load a sample onto the selected subtrack (or, with SUPER selected, a whole instrument: SFZ file or folder)." : "Load an instrument: an SFZ file or a folder of samples named by note.")
                              : "Load a WAV/AIFF/FLAC into the project's sample pool and play it on this track. With a step selected it becomes a sample lock on that step. You can also drag files onto a track.");
     clearLocks.setVisible(stepSel >= 0); kindBtn.setVisible(stepSel >= 0);
     if (stepSel >= 0) kindBtn.setButtonText(proc.uiPat.t[track].steps[stepSel].kind == 2 ? "LOCK TRIG" : "NOTE TRIG");
     spdBtn.setButtonText(kSpeedNames[proc.uiPat.t[track].speed]);
-    loadBtn.setEnabled(track < 8); kitBtn.setEnabled(track < 8 && machine() != M_MULTI && machine() != M_SUB);
+    if (wtM) loadBtn.setTooltip("Load a wavetable file onto " + juce::String(mach == M_WAVEFINDER ? (sub == 1 ? "oscillator 2 (you're on the OSC 2 page)" : "oscillator 1 (open the OSC 2 page to load oscillator 2)") : "this track")
+                                + ". More options, including MAKE FROM SAMPLE, are on SRC > WAVE. You can also drop audio files on the track.");
+    loadBtn.setEnabled(track < 8); kitBtn.setEnabled(track < 8 && machine() != M_MULTI && machine() != M_SUB && !wtM);
 }
 
 void DigivertEditor::selectTrack(int t) { track = t; stepSel = -1; seqPage = 0; subSel = 0; refreshKnobs(); content.repaint(); }
@@ -411,6 +460,7 @@ void DigivertEditor::layout() {
     cntDown.setBounds(230, 352, 36, 36); cntUp.setBounds(356, 352, 36, 36); transBtn.setBounds(400, 352, 130, 36); gridBtn.setBounds(538, 352, 170, 36);
     linBtn.setBounds(716, 352, 150, 36); rndBtn.setBounds(874, 352, 150, 36);
     instBtn.setBounds(230, 352, 200, 36); rrBtn.setBounds(438, 352, 200, 36);
+    wtLoad[0].setBounds(230, 352, 225, 36); wtMake[0].setBounds(461, 352, 225, 36); wtLoad[1].setBounds(710, 352, 225, 36); wtMake[1].setBounds(941, 352, 249, 36);
     for (int i = 0; i < 9; ++i) subBtns[i].setBounds(subBtnRect(i));
 }
 
@@ -420,7 +470,7 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
     auto& e = ed; auto& pr = e.proc;
     g.fillAll(pal::bg);
     g.setColour(pal::accent); g.setFont(juce::FontOptions(30.0f, juce::Font::bold)); g.drawText("DIGIVERT", 14, 10, 220, 40, juce::Justification::centredLeft);
-    g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("stage 2 build", 196, 22, 140, 20, juce::Justification::centredLeft);
+    g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("stage 3 build", 196, 22, 140, 20, juce::Justification::centredLeft);
     // tracks
     for (int t = 0; t < NUM_TRACKS; ++t) {
         auto r = e.trackRect(t).toFloat(); const bool on = t == e.track;
@@ -438,9 +488,31 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
         g.setColour(i == e.page ? pal::bg : pal::text); g.setFont(juce::FontOptions(15.0f, juce::Font::bold)); g.drawText(kPageNames[i], r.toNearestInt(), juce::Justification::centred); }
     for (int i = 0; i < e.numSub(); ++i) { auto r = e.subTabRect(i).toFloat(); const bool on = i == std::min(e.sub, e.numSub() - 1);
         g.setColour(on ? pal::panel2.brighter(0.2f) : pal::panel); g.fillRoundedRectangle(r, 5);
-        g.setColour(on ? pal::accent : pal::dim); g.setFont(juce::FontOptions(13.0f, juce::Font::bold)); g.drawText(kPages[e.page][i].title, r.toNearestInt(), juce::Justification::centred); }
+        g.setColour(on ? pal::accent : pal::dim); g.setFont(juce::FontOptions(13.0f, juce::Font::bold)); g.drawText(e.subTitle(i), r.toNearestInt(), juce::Justification::centred); }
     // SRC > WAVE: waveform, markers, slices
-    if (e.waveVisible()) {
+    if (e.waveVisible() && isWtMachine(e.machine())) {
+        // wavetable view: a stack of the table's waves, with the one POS picks drawn on top
+        const int nP = e.machine() == M_WAVEFINDER ? 2 : 1;
+        for (int o = 0; o < nP; ++o) {
+            const auto pr2 = e.wtPanelRect(o); g.setColour(pal::panel); g.fillRoundedRectangle(pr2.toFloat(), 8);
+            const int slot = (int)std::round(e.paramValue(o ? WT2 : WT1)); auto w = pr.wtTable(slot);
+            const auto area = pr2.reduced(14, 10).withTrimmedBottom(24);
+            g.setColour(pal::text); g.setFont(juce::FontOptions(13.0f));
+            const juce::String head = (nP > 1 ? "OSC " + juce::String(o + 1) + ": " : juce::String()) + (w ? juce::String(slot) + " " + pr.wtName(slot) + "  |  " + juce::String(w->frames) + (w->frames == 1 ? " wave" : " waves") + (w->raw ? ", raw" : "") : juce::String("no table"));
+            g.drawFittedText(head, pr2.reduced(10, 4).removeFromBottom(22), juce::Justification::centredLeft, 1);
+            if (!w) continue;
+            const float depth = 46.0f; const auto base = area.withTrimmedTop((int)depth).withTrimmedRight((int)depth).toFloat();
+            auto wavePath = [&](float frame, juce::Point<float> off) { juce::Path pth; const int Wd = (int)base.getWidth();
+                for (int x = 0; x <= Wd; x += 2) { const float y = w->read(0, frame, (float)x / (float)(Wd + 1)); const float px = base.getX() + (float)x + off.x, py = base.getCentreY() - y * base.getHeight() * 0.45f + off.y;
+                    if (x == 0) pth.startNewSubPath(px, py); else pth.lineTo(px, py); } return pth; };
+            const int shown = std::min(w->frames, 16);
+            for (int j = shown - 1; j >= 0; --j) { const float fr = shown > 1 ? (float)j / (float)(shown - 1) * (float)(w->frames - 1) : 0.0f; const float k = shown > 1 ? (float)j / (float)(shown - 1) : 0.0f;
+                g.setColour(pal::dim.withAlpha(0.25f + 0.2f * (1 - k))); g.strokePath(wavePath(fr, {k * depth, -k * depth}), juce::PathStrokeType(1.0f)); }
+            const float pos = juce::jlimit(0.0f, 1.0f, e.paramValue(o ? O2PS : O1PS) / 127.0f);
+            g.setColour(pal::accent); g.strokePath(wavePath(pos * (float)(w->frames - 1), {pos * depth, -pos * depth}), juce::PathStrokeType(2.2f));
+        }
+    }
+    else if (e.waveVisible()) {
         const auto wr = e.waveRect(); g.setColour(pal::panel); g.fillRoundedRectangle(wr.toFloat(), 8);
         const int mach = e.machine(); const Sample* smp = nullptr; InstPtr keep; SamplePtr keepS;
         if (mach == M_MULTI || mach == M_SUB) { keep = pr.instrument(e.track);
@@ -473,6 +545,7 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
                 g.setFont(juce::FontOptions(11.0f, juce::Font::bold)); g.drawText(lbl, (int)xx + 3, area.getBottom() - 16, 40, 14, juce::Justification::left); };
             if (mach == M_SINGLE || mach == M_REPITCH || mach == M_STRETCH || mach == M_STRETCHER) { marker(e.paramValue(STRT) / 127.0, pal::play, "STRT"); marker(e.paramValue(ENDP) / 127.0, pal::note, "END"); }
             if (mach == M_SINGLE) { marker(e.paramValue(LSTR) / 127.0, pal::lock, "LSTR"); marker(e.paramValue(LEND) / 127.0, pal::lock, "LEND"); }
+            if (mach == M_GRAINER) marker(e.paramValue(GPOS) / 127.0, pal::play, "POS");
             if (mach == M_SUB) { marker(e.paramValue(STRT) / 127.0, pal::play, "STRT"); marker(e.paramValue(ENDP) / 127.0, pal::note, "END"); }
         } else { g.setColour(pal::dim); g.setFont(juce::FontOptions(16.0f)); g.drawText("no sample", area, juce::Justification::centred); }
         g.setColour(pal::text); g.setFont(juce::FontOptions(13.0f));
@@ -538,6 +611,8 @@ void DigivertEditor::Content::mouseMove(const juce::MouseEvent& ev) {
     auto& e = ed; const bool onWave = e.waveVisible() && e.waveRect().contains(ev.getPosition());
     setTooltip(onWave && e.machine() == M_SLICE ? "Slice editor: drag a white marker to move a slice start (it moves the previous slice's end with it). Double-click to split a slice in two. "
                                                   "Right-click a slice to remove it (the audio stays). Alt-drag inside a slice to set its loop point (yellow, used by the loop play modes)."
+               : onWave && isWtMachine(e.machine()) ? "The wavetable: its waves stacked from first (front) to last (back). The orange wave is the one POS picks (before any animation). Drop an audio file here to load it as a table"
+                                                     + juce::String(e.machine() == M_WAVEFINDER ? " (on the right panel = oscillator 2)." : ".")
                : onWave ? "The sample this track plays, with its start, end and loop points." : juce::String());
 }
 
@@ -582,6 +657,7 @@ void DigivertEditor::loadSampleDialog() {
     if (track >= 8) return;
     const int mach = machine();
     if (mach == M_MULTI || (mach == M_SUB && subSel < 0)) { loadInstrumentDialog(); return; }
+    if (isWtMachine(mach)) { loadWtDialog(mach == M_WAVEFINDER && page == 1 && sub == 1 ? 1 : 0, false); return; }
     chooser = std::make_unique<juce::FileChooser>("Load sample", juce::File(), "*.wav;*.aif;*.aiff;*.flac");
     const int t = track, sb = mach == M_SUB ? subSel : -1, step = stepSel;
     chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
@@ -589,6 +665,21 @@ void DigivertEditor::loadSampleDialog() {
             if (!safe) return; const auto f = fc.getResult(); if (!f.existsAsFile()) return;
             const bool ok = sb >= 0 ? safe->proc.setSubtrackSample(t, sb, f) : safe->proc.loadSample(t, f, step) > 0;
             if (ok) { safe->proc.noteUserActivity(); safe->refreshKnobs(); safe->content.repaint(); } });
+}
+
+juce::Rectangle<int> DigivertEditor::wtPanelRect(int osc) const {
+    if (machine() == M_WAVEFINDER) return {230 + osc * 484, 142, 476, 204};
+    return waveRect();
+}
+
+void DigivertEditor::loadWtDialog(int osc, bool generate) {
+    if (track >= 8) return;
+    chooser = std::make_unique<juce::FileChooser>(generate ? "Make a wavetable from a sample" : "Load wavetable", juce::File(), "*.wav;*.aif;*.aiff;*.flac");
+    const int t = track, step = stepSel;
+    chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+        [safe = juce::Component::SafePointer<DigivertEditor>(this), t, step, osc, generate](const juce::FileChooser& fc) {
+            if (!safe) return; const auto f = fc.getResult(); if (!f.existsAsFile()) return;
+            if (safe->proc.loadWavetable(t, f, osc, step, generate) > 0) { safe->proc.noteUserActivity(); safe->refreshKnobs(); safe->content.repaint(); } });
 }
 
 void DigivertEditor::filesDropped(const juce::StringArray& files, int x, int y) {
@@ -601,6 +692,11 @@ void DigivertEditor::filesDropped(const juce::StringArray& files, int x, int y) 
     int t = track; bool onTrack = false; for (int i = 0; i < 8; ++i) if (trackRect(i).contains(p)) { t = i; onTrack = true; }
     if (t >= 8) return;
     const juce::File f0(files[0]); const int mach = (int)std::round(proc.getParam(t, MACH));
+    if (isWtMachine(mach)) {      // onto osc 2's panel = osc 2; with a step selected = a table lock
+        const int osc = (!onTrack && t == track && waveVisible() && mach == M_WAVEFINDER && wtPanelRect(1).contains(p)) || (!onTrack && t == track && mach == M_WAVEFINDER && page == 1 && sub == 1) ? 1 : 0;
+        proc.loadWavetable(t, f0, osc, (!onTrack && t == track) ? stepSel : -1);
+        proc.noteUserActivity(); refreshKnobs(); content.repaint(); return;
+    }
     if (mach == M_MULTI || mach == M_SUB) {
         if (mach == M_SUB && !f0.isDirectory() && !f0.hasFileExtension("sfz")) { const int first = t == track ? std::max(0, subSel) : 0;
             for (int k = 0; k < files.size() && first + k < NUM_SUB; ++k) proc.setSubtrackSample(t, first + k, juce::File(files[k])); }

@@ -3,6 +3,7 @@
 #include "Params.h"
 #include "Dsp.h"
 #include "Fx.h"
+#include "Wavetable.h"
 #include <atomic>
 #include <array>
 #include <cstring>
@@ -112,6 +113,17 @@ struct Voice {
     double head = 0, prevStart = 0; bool headDone = false; int spawnIn = 0; Grain gr[4]; int nextOnset = 0;
     int segK = 0, segT = 0, segPeriod = 1; double segStart = 0, segPos = 0, segSpan = 1;
     float vibPh = 0, vibT = 0; float choke = 1, chokeStep = 0;
+    // unison (sample players): one read position per unison voice
+    double upos[8] = {}; uint8_t uDone = 0;
+    // Grainer
+    struct GGrain { double pos = 0, inc = 1; int age = 0, len = 1, atk = 1, rel = 1; float gl = 1, gr = 1; bool on = false; };
+    GGrain gg[8]; double gHead = 0, gNext = 0;
+    // wavetable machines: osc phases per unison voice (Wavefinder osc 1-2; Waveswarmer main + 6 swarm), animation, noise
+    struct Anim { float t = 0, ph = 0, r0 = 0, r1 = 0, out = 0; };
+    double oph[2][8] = {}; double swPh[6][8] = {}; float phLfo[6] = {}; Anim anim[2];
+    float prevPos[2] = {-1, -1}, prevLev[2] = {0, 0}, prevMix = 0, prevDt = 0; float nzLp = 0, nzHp = 0, nmz = 0;
+    // machine filter (Grainer, Stretcher)
+    Biquad shLo[2], shHi[2]; SVF ma[2], mb[2];
 };
 
 struct Engine {
@@ -122,7 +134,8 @@ struct Engine {
     // sample pool + instruments: the message thread owns them; the audio thread only reads raw pointers.
     std::atomic<const Sample*> pool[POOL]; std::atomic<uint32_t> poolGen[POOL];
     std::atomic<const Instrument*> inst[8]; std::atomic<uint32_t> instGen[8];
-    SamplePtr poolOwn[POOL]; InstPtr instOwn[8];                          // message thread only
+    std::atomic<const Wavetable*> wtPool[WTPOOL];                         // wavetable pool (same hand-off rules as samples)
+    SamplePtr poolOwn[POOL]; InstPtr instOwn[8]; WtPtr wtOwn[WTPOOL];       // message thread only
     struct Retired { std::shared_ptr<const void> p; int ticks = 0; };
     std::vector<Retired> graveyard;                                         // message thread only
 
@@ -160,6 +173,7 @@ struct Engine {
         for (auto& a : lastPlayedKSub) for (auto& k : a) k = -1000000;
         for (int i = 0; i < POOL; ++i) { pool[i].store(nullptr); poolGen[i].store(0); }
         for (int t = 0; t < 8; ++t) { inst[t].store(nullptr); instGen[t].store(0); }
+        for (auto& w : wtPool) w.store(nullptr);
     }
     void clearLocks() { for (auto& t : ovl) for (auto& v : t) v = std::nanf(""); for (auto& a : subOvl) for (auto& b : a) for (auto& v : b) v = std::nanf(""); }
 
@@ -186,6 +200,10 @@ struct Engine {
         if (t < 0 || t >= 8) return;
         retire(instOwn[t]); instOwn[t] = std::move(in);
         inst[t].store(instOwn[t].get()); instGen[t].fetch_add(1);
+    }
+    void setWavetable(int slot, WtPtr w) {
+        if (slot <= 0 || slot >= WTPOOL) return;
+        retire(wtOwn[slot]); wtOwn[slot] = std::move(w); wtPool[slot].store(wtOwn[slot].get());
     }
     // call ~10x a second from the message thread: frees retired data once no audio block can still be using it
     void collectGarbage() { for (auto& r : graveyard) ++r.ticks; graveyard.erase(std::remove_if(graveyard.begin(), graveyard.end(), [](const Retired& r) { return r.ticks > 30; }), graveyard.end()); }
@@ -261,11 +279,16 @@ struct Engine {
             else { int best = 1 << 20; for (int i = 0; i < (int)in->zones.size(); ++i) { const int d = std::abs(in->zones[(size_t)i].root - note); if (d < best) { best = d; zi = i; } } }
             reg = pickRegion(t, *in, zi, vel); if (!reg || !reg->s || reg->s->len() < 4) return;
             smp = reg->s;
+        } else if (isWtMachine(mach)) {
+            const int w1 = (int)std::round(pv(t, WT1)), w2 = (int)std::round(pv(t, WT2));
+            const bool has1 = w1 > 0 && w1 < WTPOOL && wtPool[w1].load(), has2 = mach == M_WAVEFINDER && w2 > 0 && w2 < WTPOOL && wtPool[w2].load();
+            if (!has1 && !has2) return;
+            smp = &emptySample();
         } else {
             slot = (int)std::round(pv(t, SLOT)); if (slot <= 0 || slot >= POOL) return;
             smp = pool[slot].load(std::memory_order_acquire); gen = poolGen[slot].load(); if (!smp || smp->len() < 4) return;
         }
-        const int poly = std::max(1, (int)pv(t, POLY)), pmode = (int)pv(t, PMODE);
+        const int poly = std::max(1, (int)pv(t, POLY)), pmode = effPmode(t, mach);
         const bool mono = mach == M_STRETCHER || ((pmode >= 2 || poly == 1) && sub < 0);
         // choke groups (subtracks)
         if (sub >= 0) { const int cg = (int)spv(t, sub, CHOKE); if (cg > 0) for (int s = 0; s < NUM_SUB; ++s) if (s != sub && (int)spv(t, s, CHOKE) == cg && voices[t][s].active) { voices[t][s].chokeStep = 1.0f / (0.004f * sr); } }
@@ -319,8 +342,26 @@ struct Engine {
         v->headDone = false; v->spawnIn = 0; v->segK = 0; v->segT = 0; v->segPeriod = 1;
         for (auto& g : v->gr) g.on = false;
         v->nextOnset = 0;
+        // Grainer / wavetable machines
+        for (auto& g : v->gg) g.on = false;
+        v->gHead = 0; v->gNext = 0;
+        for (auto& a : v->anim) { a.t = 0; a.ph = 0; a.r0 = rng.next(); a.r1 = rng.next(); a.out = 0; }
+        v->prevPos[0] = v->prevPos[1] = -1; v->uDone = 0;
+        if (isWtMachine(mach)) {
+            const bool randPh = mach == M_WAVEFINDER ? pv(t, OPHS) >= 0.5f : false;
+            const int rt = (int)pv(t, WRTG);                // Waveswarmer: 0 off, 1 main, 2 swarm, 3 all
+            // Wavefinder: RESET starts every oscillator at phase 0, RAND at a random phase.
+            // Waveswarmer: RTRG picks which oscillators restart at 0; the others keep running (random on the first note).
+            const bool resetMain = mach == M_WAVEFINDER ? !randPh : (rt == 1 || rt == 3), resetSwarm = rt >= 2;
+            for (int o = 0; o < 2; ++o) for (int u = 0; u < 8; ++u) {
+                if (mach == M_WAVEFINDER || o == 0) { if (resetMain) v->oph[o][u] = 0.0; else if (randPh || !wasActive) v->oph[o][u] = rng.next(); }
+            }
+            if (mach == M_WAVESWARMER) for (int k = 0; k < 6; ++k) for (int u = 0; u < 8; ++u) { if (resetSwarm) v->swPh[k][u] = 0.0; else if (!wasActive) v->swPh[k][u] = rng.next(); }
+            for (int k = 0; k < 6; ++k) v->phLfo[k] = rng.next();
+        }
         v->amp.gate(true); v->fenv.gate(true); v->menv.gate(vp(*v, t, MRST) >= 0.5f || !wasActive);
         v->l1.trig((int)vp(*v, t, L1MOD), vp(*v, t, L1SPH)); v->l2.trig((int)vp(*v, t, L2MOD), vp(*v, t, L2SPH));
+        if (!wasActive) for (int c = 0; c < 2; ++c) { v->shLo[c].reset(); v->shHi[c].reset(); v->ma[c].reset(); v->mb[c].reset(); }
         if (pmode == 1 && sub < 0) { trackLfo[t][0].trig((int)pv(t, L1MOD), pv(t, L1SPH)); trackLfo[t][1].trig((int)pv(t, L2MOD), pv(t, L2SPH)); }
         if (!wasActive) for (int c = 0; c < 2; ++c) { v->mm[c].reset(); v->bwH[c].reset(); v->bwL[c].reset(); }
         // start position
@@ -328,10 +369,14 @@ struct Engine {
         v->pos = v->rev ? hi : lo;
         if (!v->fixedRegion && play == 3) v->pos = clampd(vp(*v, t, LEND) / 127.0 * (len - 1), lo, hi);
         v->head = v->pos; v->prevStart = v->pos;
+        for (auto& u : v->upos) u = v->pos;
         if (mach == M_STRETCHER || mach == M_STRETCH) { // first onset after the start (BEAT)
             const auto& on = smp->onsets; int k = 0; while (k < (int)on.size() && on[(size_t)k] <= v->head) ++k; v->nextOnset = k; }
         (void)probe;
     }
+    static const Sample& emptySample() { static const Sample e; return e; }
+    // Grainer has no plain POLY mode: its voices always share one LFO (POLY M.LFO)
+    int effPmode(int t, int mach) const { const int pm = (int)pv(t, PMODE); return (mach == M_GRAINER && pm == 0) ? 1 : pm; }
     static double clampd(double x, double lo, double hi) { if (!(x >= lo)) return lo; return x > hi ? hi : x; }
 
     void regionBounds(const Voice& v, int t, const Mods& md, double& lo, double& hi) const {
@@ -376,17 +421,18 @@ struct Engine {
     void renderVoice(int t, Voice& v, float* oL, float* oR, int n, float stepsPerSec) {
         // the sample or instrument changed under the voice: stop it (its data may be freed soon)
         if (v.inst) { if (inst[t].load(std::memory_order_acquire) != v.inst || instGen[t].load() != v.instGen) { v.active = false; return; } }
+        else if (isWtMachine(v.mach)) {}                     // tables are read fresh every 32 samples (a step lock or a new table switches them live)
         else if (v.slot <= 0 || pool[v.slot].load(std::memory_order_acquire) != v.smp || poolGen[v.slot].load() != v.gen) { v.active = false; return; }
         const Sample& s = *v.smp;
         const int CR = 32;
-        for (int o = 0; o < n; o += CR) {
-            const int m = std::min(CR, n - o);
+        for (int ck = 0; ck < n; ck += CR) {
+            const int m = std::min(CR, n - ck);
             if (v.gateLeft >= 0) { v.gateLeft -= m; if (v.gateLeft <= 0 && v.gate) { releaseVoice(v); v.gateLeft = -1; } }
             // modulation: mod env -> LFO2 -> LFO1 (each can target the next)
             Mods md; const bool ahd = vp(v, t, EMODE) < 0.5f;
             const float me = v.menv.run(m, sr, 0, knobTime(vp(v, t, MATK)), 0, knobTime(vp(v, t, MDEC)), vp(v, t, MSUS) / 127.0f, knobTime(vp(v, t, MREL)), false, v.gate);
             md.dst[0] = (int)vp(v, t, MDST) - 1; md.amt[0] = me * vp(v, t, MDEP) / 64.0f;
-            const bool shared = pv(t, PMODE) == 1 && v.sub < 0;
+            const bool shared = effPmode(t, v.mach) == 1 && v.sub < 0;
             Lfo& la = shared ? trackLfo[t][1] : v.l2; Lfo& lb = shared ? trackLfo[t][0] : v.l1;
             const float o2 = la.run(m, sr, stepsPerSec, mp(v, t, L2SPD, md), kMult[(int)mp(v, t, L2MUL, md)], mp(v, t, L2FAD, md), (int)vp(v, t, L2WAV), vp(v, t, L2SPH), (int)vp(v, t, L2MOD));
             md.dst[1] = (int)vp(v, t, L2DST) - 1; md.amt[1] = o2 * mp(v, t, L2DEP, md) / 64.0f;
@@ -410,6 +456,7 @@ struct Engine {
                 semis += dep * f * std::sin(2 * kPi * v.vibPh);
             }
             if (v.mach == M_STRETCHER) semis = clampf(semis, -24, 24);
+            if (v.mach == M_GRAINER) semis = clampf(semis, -48, 48);
             const double pitchRatio = std::pow(2.0, semis / 12.0) * s.sr / sr;
             // region and time handling per machine
             double lo, hi; regionBounds(v, t, md, lo, hi);
@@ -430,6 +477,9 @@ struct Engine {
                 case M_STRETCH: { const double dur = kBars[(int)clampf(mp(v, t, BARS, md), 0, 13)] * barSec;
                     headInc = (hi - lo) / (dur * sr); gmode = 1; G = (int)(0.030 * sr); ov = 2; break; }
                 case M_WERP: { gmode = 2; break; }
+                case M_GRAINER: { gmode = 3; break; }
+                case M_WAVEFINDER: { gmode = 4; break; }
+                case M_WAVESWARMER: { gmode = 5; break; }
                 case M_STRETCHER: {
                     const int sync = (int)std::round(mp(v, t, SYNC, md)); const float sv = mp(v, t, STRC, md);
                     double speed;
@@ -449,8 +499,29 @@ struct Engine {
             const float kRes = 2.0f - 1.95f * mp(v, t, RESO, md) / 127.0f; const float typ = mp(v, t, FTYP, md) / 127.0f;
             const float baseV = mp(v, t, BASE, md), wid = mp(v, t, WDTH, md);
             const float hpHz = baseV <= 0.5f ? 0.0f : knobHz(baseV), lpHz = knobHz(baseV) * std::pow(2.0f, wid / 127.0f * 10.0f);
-            for (int c = 0; c < 2; ++c) { v.mm[c].set(fq, sr, kRes); if (hpHz > 0) v.bwH[c].set(hpHz, sr, 1.414f); v.bwL[c].set(std::min(lpHz, sr * 0.45f), sr, 1.414f); }
-            const bool bwLp = lpHz < 19000.0f;
+            const bool mfOn = hasMachFilter(v.mach);
+            const float spr = isWtMachine(v.mach) ? 0.0f : mp(v, t, FSPR, md) / 64.0f;          // +-1 octave between left and right
+            for (int c = 0; c < 2; ++c) { const float sf = spr == 0 ? 1.0f : std::pow(2.0f, c == 0 ? -spr : spr);
+                if (!mfOn) { v.mm[c].set(fq * sf, sr, kRes); if (hpHz > 0) v.bwH[c].set(hpHz, sr, 1.414f); v.bwL[c].set(std::min(lpHz, sr * 0.45f), sr, 1.414f); } }
+            const bool bwLp = !mfOn && lpHz < 19000.0f;
+            const float hpHzE = mfOn ? 0.0f : hpHz;
+            // machine filter (Grainer, Stretcher): low shelf, high shelf, then one of 8 filter types; no envelope
+            const int mtyp = (int)mp(v, t, MTYP, md);
+            if (mfOn) {
+                const float lg = mp(v, t, LOG, md) / 64.0f * 18.0f, hg = mp(v, t, HIG, md) / 64.0f * 18.0f;
+                const float mfq = knobHz(mp(v, t, FREQ, md));
+                for (int c = 0; c < 2; ++c) {
+                    v.shLo[c].shelf(false, knobHz(mp(v, t, LOF, md)), sr, lg); v.shHi[c].shelf(true, knobHz(mp(v, t, HIF, md)), sr, hg);
+                    const float f = mfq * (spr == 0 ? 1.0f : std::pow(2.0f, c == 0 ? -spr : spr));
+                    switch (mtyp) {
+                        case 0: v.ma[c].set(f, sr, 1.3f); v.mb[c].set(f, sr, kRes); break;               // LP 4
+                        case 4: v.ma[c].set(f, sr, kRes); v.mb[c].set(std::min(f * 2.0f, sr * 0.45f), sr, 1.0f); break;  // LP + notch an octave up
+                        case 6: v.ma[c].set(f, sr, std::max(kRes, 0.6f)); v.mb[c].set(std::min(f * 1.5f, sr * 0.45f), sr, std::max(kRes, 0.6f)); break; // double notch
+                        default: v.ma[c].set(f, sr, mtyp == 5 ? std::max(kRes, 0.3f) : kRes); break;
+                    }
+                }
+            }
+            const bool shelvesOn = mfOn && (std::fabs(mp(v, t, LOG, md)) > 0.25f || std::fabs(mp(v, t, HIG, md)) > 0.25f);
             const float drive = 1.0f + mp(v, t, OVER, md) / 127.0f * 24.0f, odComp = 1.0f / std::sqrt(drive);
             const int chain = (int)pv(t, CHAIN);
             const float bits = 16.0f - pv(t, BR) / 127.0f * 15.0f, q = std::pow(2.0f, bits - 1); const int srr = 1 + (int)(pv(t, SRR) / 127.0f * 40.0f);
@@ -469,20 +540,159 @@ struct Engine {
                 segPeriod = std::max(16, (int)(dur * sr / N));
             }
             const int smod = (int)vp(v, t, SMOD), algo = (int)vp(v, t, ALGO);
+            // ---- unison (Single Player, Multi Player, Wavefinder, Waveswarmer)
+            const int U = hasUnison(v.mach) ? std::max(1, std::min(8, (int)std::lround(pv(t, UNI)))) : 1;
+            float uRat[8], uL[8], uR[8];
+            { const float det = pv(t, UDTN) / 127.0f * 0.5f, us = pv(t, USPR) / 127.0f, ug = 1.0f / std::sqrt((float)U);
+              for (int u = 0; u < U; ++u) { const float uo = U > 1 ? (float)u / (float)(U - 1) * 2.0f - 1.0f : 0.0f;
+                  uRat[u] = std::pow(2.0f, uo * det / 12.0f); const float pn = clampf(uo * us, -1, 1);
+                  uL[u] = U > 1 ? ug * std::cos((pn + 1) * kPi * 0.25f) * 1.414f : 1.0f; uR[u] = U > 1 ? ug * std::sin((pn + 1) * kPi * 0.25f) * 1.414f : 1.0f; } }
+            // ---- Grainer settings for this 32-sample chunk
+            const double gSize = 0.01 * std::pow(200.0, mp(v, t, GSIZ, md) / 127.0) * sr;
+            const int gAmt = std::max(1, std::min(8, (int)std::lround(mp(v, t, GAMT, md)))), gMod = (int)vp(v, t, GMOD);
+            const float gDens = mp(v, t, DENS, md);
+            double gHop = 1;
+            if (gmode == 3) {
+                if (gMod == 2) gHop = gSize * gDens / 127.0;
+                else if (gMod == 1) gHop = kGrainDiv[std::max(0, std::min(15, (int)std::lround(gDens / 127.0f * 15.0f)))] * sr / std::max(0.01f, stepsPerSec);
+                else gHop = gSize / gAmt;
+            }
+            const double gOv = gmode != 3 ? 1.0 : gMod == 0 ? std::max(1.0, gAmt * gDens / 127.0) : std::max(1.0, std::min((double)gAmt, gHop > 0.5 ? gSize / gHop : (double)gAmt));
+            const float gNorm = 1.0f / std::sqrt((float)gOv);
+            // ---- wavetable machines: tables, animation, pitch
+            const Wavetable* tb[2] = {nullptr, nullptr}; float tPos[2] = {0, 0}, tLev[2] = {0, 0}; double tInc[2] = {0, 0}; int tLvl[2] = {0, 0};
+            float wMix = 0, wDt = 0; double swRat[6] = {1, 1, 1, 1, 1, 1}; float swPm[6] = {}; float swL[6] = {}, swR[6] = {};
+            float nzLvl = 0, nzCol = 0, nmAmt = 0;
+            if (gmode >= 4) {
+                auto table = [&](int prm) -> const Wavetable* { const int sl = (int)std::lround(mp(v, t, prm, md)); return sl > 0 && sl < WTPOOL ? wtPool[sl].load(std::memory_order_acquire) : nullptr; };
+                tb[0] = table(WT1); if (gmode == 4) tb[1] = table(WT2);
+                const double hz0 = 261.6256 * std::pow(2.0, semis / 12.0);
+                const int nO = gmode == 4 ? 2 : 1;
+                for (int o = 0; o < nO; ++o) {
+                    const int pPos = o ? O2PS : O1PS, pAp = o ? O2AP : O1AP, pSp = o ? O2SP : O1SP, pAn = o ? O2AN : O1AN, pLv = o ? O2LV : O1LV, pAl = o ? O2AL : O1AL;
+                    const Wavetable* other = gmode == 4 ? tb[1 - o] : tb[0];
+                    const float an = runAnim(v.anim[o], (int)vp(v, t, pAn), mp(v, t, pSp, md), m, other, gmode == 4 ? v.prevPos[1 - o] : v.prevPos[0]);
+                    tPos[o] = clampf(mp(v, t, pPos, md) / 127.0f + mp(v, t, pAp, md) / 64.0f * an, 0, 1);
+                    if (gmode == 4) tLev[o] = clampf(mp(v, t, pLv, md) / 127.0f + mp(v, t, pAl, md) / 64.0f * an, 0, 1);
+                    else { tLev[o] = 1;
+                        wMix = clampf(mp(v, t, WMIX, md) / 127.0f + mp(v, t, AMIX, md) / 64.0f * an, 0, 1);
+                        wDt = clampf(mp(v, t, WDTN, md) / 127.0f + mp(v, t, ADTN, md) / 64.0f * an, 0, 1); }
+                    double hz = hz0; if (o == 1) hz *= std::pow(2.0, mp(v, t, O2DT, md) / 12.0);
+                    if (gmode == 5) { const double mainHz = hz * std::pow(2.0, (double)(int)std::lround(pv(t, MOCT)));
+                        tInc[0] = mainHz / sr; tInc[1] = hz / sr; }
+                    else tInc[o] = hz / sr;
+                    if (tb[o]) tLvl[o] = tb[o]->levelFor((float)(hz * (gmode == 5 ? 1.07 : 1.0) * uRat[U - 1]), sr);
+                }
+                if (gmode == 5) {
+                    static const float kSwOff[6] = {-1.0f, -0.62f, -0.24f, 0.24f, 0.62f, 1.0f}, kSwPan[6] = {-0.8f, 0.5f, -0.3f, 0.3f, -0.5f, 0.8f};
+                    const float dS = 0.01f + wDt * wDt * 1.0f;               // outer copies up to about a semitone away
+                    const float ph = mp(v, t, PHAS, md) / 127.0f;
+                    for (int k = 0; k < 6; ++k) { swRat[k] = std::pow(2.0, kSwOff[k] * dS / 12.0);
+                        v.phLfo[k] += (0.11f + 0.17f * (float)k) * (float)m / sr; v.phLfo[k] -= std::floor(v.phLfo[k]);
+                        swPm[k] = ph * 0.35f * std::sin(2 * kPi * v.phLfo[k]);
+                        swL[k] = std::cos((kSwPan[k] + 1) * kPi * 0.25f) * 1.414f; swR[k] = std::sin((kSwPan[k] + 1) * kPi * 0.25f) * 1.414f; }
+                    nzLvl = mp(v, t, NLEV, md) / 127.0f * 0.6f; nzCol = mp(v, t, NCOL, md) / 64.0f; nmAmt = mp(v, t, NMOD, md) / 127.0f * 0.12f;
+                }
+                if (v.prevPos[0] < 0) { v.prevMix = wMix; v.prevDt = wDt; }       // first chunk of the note: no glide from the last note's values
+                for (int o = 0; o < 2; ++o) if (v.prevPos[o] < 0) { v.prevPos[o] = tPos[o]; v.prevLev[o] = tLev[o]; }
+            }
+            const float pp0[2] = {v.prevPos[0], v.prevPos[1]}, pl0[2] = {v.prevLev[0], v.prevLev[1]}, pm0 = v.prevMix;
+            const float swG0 = 1.0f / std::sqrt(1.0f + pm0 * pm0), swG1 = 1.0f / std::sqrt(1.0f + wMix * wMix);
+            const float nzA = nzCol < 0 ? std::exp(-2 * kPi * (200.0f * std::pow(100.0f, 1.0f + nzCol)) / sr) : 0.0f;
+            const float nzB = nzCol > 0 ? std::exp(-2 * kPi * (20.0f * std::pow(400.0f, nzCol)) / sr) : 0.0f;
+            // plain playback step for one read position (used once, or once per unison voice)
+            auto stepRead = [&](double& pos, double incU, float& l, float& r) -> bool {
+                if (loopOn && play == 2 && pos >= le) pos -= loopLen;
+                else if (loopOn && play == 3 && pos <= ls) pos += loopLen;
+                else if ((incU > 0 && pos >= hi) || (incU < 0 && pos <= lo) || pos >= len - 1 || pos < 0) return false;
+                rd(s, pos, l, r);
+                if (xf > 1 && loopOn) {
+                    const double into = play == 2 ? pos - (le - xf) : (ls + xf) - pos;
+                    if (into > 0) { const float w = (float)(into / xf); const double p2 = play == 2 ? pos - loopLen : pos + loopLen; float y0, y1; rd(s, p2, y0, y1);
+                        l = l * (1 - w) + y0 * w; r = r * (1 - w) + y1 * w; }
+                }
+                pos += incU; return true;
+            };
             for (int i = 0; i < m; ++i) {
                 if (!v.active) break;
                 float x[2] = {0, 0};
                 if (gmode == 0) {
-                    if (loopOn && play == 2 && v.pos >= le) v.pos -= loopLen;
-                    else if (loopOn && play == 3 && v.pos <= ls) v.pos += loopLen;
-                    else if ((inc > 0 && v.pos >= hi) || (inc < 0 && v.pos <= lo) || v.pos >= len - 1 || v.pos < 0) { v.active = false; break; }
-                    rd(s, v.pos, x[0], x[1]);
-                    if (xf > 1 && loopOn) {
-                        const double into = play == 2 ? v.pos - (le - xf) : (ls + xf) - v.pos;
-                        if (into > 0) { const float w = (float)(into / xf); const double p2 = play == 2 ? v.pos - loopLen : v.pos + loopLen; float y0, y1; rd(s, p2, y0, y1);
-                            x[0] = x[0] * (1 - w) + y0 * w; x[1] = x[1] * (1 - w) + y1 * w; }
+                    if (U <= 1) { if (!stepRead(v.pos, inc, x[0], x[1])) { v.active = false; break; } }
+                    else {
+                        for (int u = 0; u < U; ++u) { if (v.uDone & (1u << u)) continue; float l, r;
+                            if (!stepRead(v.upos[u], inc * uRat[u], l, r)) { v.uDone = (uint8_t)(v.uDone | (1u << u)); continue; }
+                            x[0] += l * uL[u]; x[1] += r * uR[u]; }
+                        if (v.uDone == (uint8_t)((1u << U) - 1)) { v.active = false; break; }
                     }
-                    v.pos += inc;
+                } else if (gmode == 3) {
+                    // ---- Grainer: up to 8 grains per voice, started by the play mode, read at the note's pitch
+                    const int L = len;
+                    if (L >= 64) {
+                        v.gNext -= 1.0; int guard = 0;
+                        while (v.gNext <= 0 && guard++ < 9) {
+                            int freeG = -1, oldest = 0; for (int k = 0; k < gAmt; ++k) { if (!v.gg[k].on) { freeG = k; break; } if (v.gg[k].age > v.gg[oldest].age) oldest = k; }
+                            int use = -1;
+                            if (gMod == 2) { if (freeG < 0) { v.gNext = 1; break; } use = freeG; v.gNext += gHop; }
+                            else if (gMod == 1) { use = freeG >= 0 ? freeG : oldest; v.gNext += std::max(1.0, gHop); }
+                            else { if (freeG >= 0 && rng.next() * 127.0f < gDens) use = freeG; v.gNext += std::max(1.0, gHop * (0.5 + rng.next())); }
+                            if (use < 0) continue;
+                            auto& gn = v.gg[use];
+                            const double spread = mp(v, t, GSPR, md) / 127.0;
+                            double st = mp(v, t, GPOS, md) / 127.0 * (L - 1) + v.gHead + spread * (rng.next() - 0.5) * L;
+                            st -= L * std::floor(st / L);
+                            const bool fwd = rng.next() * 100.0f < mp(v, t, GDIR, md);
+                            // OSC mode without spread: line the new grain up with the waveform of the newest grain still
+                            // playing, so overlapping grains stay in tune instead of beating at the grain rate
+                            if (gMod == 2 && spread < 0.02 && fwd) { int nw = -1; for (int k = 0; k < 8; ++k) if (v.gg[k].on && v.gg[k].inc > 0 && (nw < 0 || v.gg[k].age < v.gg[nw].age)) nw = k;
+                                if (nw >= 0) { double ex = v.gg[nw].pos; ex -= L * std::floor(ex / L); st = wsola(s, st, ex, (int)(0.008 * s.sr)); } }
+                            gn.on = true; gn.pos = st; gn.inc = pitchRatio * (fwd ? 1.0 : -1.0); gn.age = 0; gn.len = std::max(16, (int)gSize);
+                            const float fade = mp(v, t, GFAD, md) / 127.0f, shp = mp(v, t, GSHP, md) / 127.0f;
+                            gn.atk = std::max(8, (int)(gn.len * fade * shp)); gn.rel = std::max(8, (int)(gn.len * fade * (1 - shp)));
+                            if (gn.atk + gn.rel > gn.len) { const float k2 = (float)gn.len / (float)(gn.atk + gn.rel); gn.atk = std::max(1, (int)(gn.atk * k2)); gn.rel = std::max(1, (int)(gn.rel * k2)); }
+                            const float pn = (rng.next() * 2 - 1) * mp(v, t, GPAN, md) / 127.0f;
+                            gn.gl = std::cos((pn + 1) * kPi * 0.25f) * 1.414f; gn.gr = std::sin((pn + 1) * kPi * 0.25f) * 1.414f;
+                        }
+                        v.gHead += mp(v, t, SCAN, md) / 32.0 * s.sr / sr; v.gHead -= L * std::floor(v.gHead / L);
+                        for (auto& gn : v.gg) { if (!gn.on) continue;
+                            double pp = gn.pos; pp -= L * std::floor(pp / L);
+                            float y0, y1; rd(s, pp, y0, y1);
+                            float w = gn.age < gn.atk ? 0.5f - 0.5f * std::cos(kPi * (float)gn.age / (float)gn.atk) : 1.0f;
+                            const int fromEnd = gn.len - gn.age; if (fromEnd < gn.rel) w *= 0.5f - 0.5f * std::cos(kPi * (float)fromEnd / (float)gn.rel);
+                            x[0] += y0 * w * gn.gl; x[1] += y1 * w * gn.gr;
+                            gn.pos += gn.inc; if (++gn.age >= gn.len) gn.on = false; }
+                        x[0] *= gNorm; x[1] *= gNorm;
+                    }
+                } else if (gmode == 4) {
+                    // ---- Wavefinder: two wavetable oscillators
+                    const float wI = (float)(i + 1) / (float)m;
+                    for (int o = 0; o < 2; ++o) {
+                        const Wavetable* T = tb[o]; if (!T) continue;
+                        const float lv = pl0[o] + (tLev[o] - pl0[o]) * wI; if (lv < 1e-4f) { for (int u = 0; u < U; ++u) { v.oph[o][u] += tInc[o] * uRat[u]; v.oph[o][u] -= std::floor(v.oph[o][u]); } continue; }
+                        const float fr = (pp0[o] + (tPos[o] - pp0[o]) * wI) * (float)(T->frames - 1);
+                        for (int u = 0; u < U; ++u) { double& ph = v.oph[o][u]; const float y = T->read(tLvl[o], fr, (float)ph) * lv * 0.5f;
+                            ph += tInc[o] * uRat[u]; ph -= std::floor(ph); x[0] += y * uL[u]; x[1] += y * uR[u]; }
+                    }
+                } else if (gmode == 5) {
+                    // ---- Waveswarmer: main oscillator + 6 detuned copies, noise
+                    const float wI = (float)(i + 1) / (float)m; const Wavetable* T = tb[0];
+                    const float nz = rng.bi();
+                    if (T) {
+                        const float fr = (pp0[0] + (tPos[0] - pp0[0]) * wI) * (float)(T->frames - 1);
+                        const float mx = pm0 + (wMix - pm0) * wI, gm = swG0 + (swG1 - swG0) * wI, gS = mx * gm * 0.408f;
+                        v.nmz += 0.04f * (nz - v.nmz); const double fm = 1.0 + nmAmt * v.nmz * 3.0;
+                        for (int u = 0; u < U; ++u) {
+                            double& ph = v.oph[0][u]; const float y = T->read(tLvl[0], fr, (float)ph) * gm * 0.5f;
+                            ph += tInc[0] * uRat[u]; ph -= std::floor(ph); x[0] += y * uL[u]; x[1] += y * uR[u];
+                            if (gS > 1e-4f) for (int k = 0; k < 6; ++k) { double& sq = v.swPh[k][u]; float rp = (float)sq + swPm[k]; rp -= std::floor(rp);
+                                const float z = T->read(tLvl[0], fr, rp) * gS * 0.5f; sq += tInc[1] * swRat[k] * uRat[u] * fm; sq -= std::floor(sq);
+                                x[0] += z * swL[k] * uL[u]; x[1] += z * swR[k] * uR[u]; }
+                            else for (int k = 0; k < 6; ++k) { double& sq = v.swPh[k][u]; sq += tInc[1] * swRat[k] * uRat[u]; sq -= std::floor(sq); }
+                        }
+                    }
+                    if (nzLvl > 0) { float n2 = nz;
+                        if (nzCol < 0) { v.nzLp = n2 + nzA * (v.nzLp - n2); n2 = v.nzLp * (1.0f + 2.0f * -nzCol); }
+                        else if (nzCol > 0) { v.nzHp = n2 + nzB * (v.nzHp - n2); n2 = n2 - v.nzHp; }
+                        x[0] += n2 * nzLvl * 0.5f; x[1] += n2 * nzLvl * 0.5f; }
                 } else if (gmode == 1) {
                     // ---- granular stretch: a head walks the region at the stretch speed, grains read at the pitch
                     const double dir = v.rev ? -1.0 : 1.0;
@@ -537,8 +747,23 @@ struct Engine {
                 for (int c = 0; c < 2; ++c) {
                     float y = x[c];
                     auto od = [&](float z) { return drive > 1.01f ? std::tanh(z * drive) * odComp : z; };
-                    auto bw = [&](float z) { float l, b, h; if (hpHz > 0) { v.bwH[c].tick(z, l, b, h); z = h; } if (bwLp) { v.bwL[c].tick(z, l, b, h); z = l; } return z; };
-                    auto mmf = [&](float z) { float l, b, h; v.mm[c].tick(z, l, b, h); return typ < 0.5f ? l + (b - l) * typ * 2 : b + (h - b) * (typ - 0.5f) * 2; };
+                    auto bw = [&](float z) { float l, b, h; if (hpHzE > 0) { v.bwH[c].tick(z, l, b, h); z = h; } if (bwLp) { v.bwL[c].tick(z, l, b, h); z = l; } return z; };
+                    auto mmf = [&](float z) {
+                        float l, b, h;
+                        if (!mfOn) { v.mm[c].tick(z, l, b, h); return typ < 0.5f ? l + (b - l) * typ * 2 : b + (h - b) * (typ - 0.5f) * 2; }
+                        if (shelvesOn) z = v.shHi[c].tick(v.shLo[c].tick(z));
+                        float l2, b2, h2;
+                        switch (mtyp) {
+                            case 0: v.ma[c].tick(z, l, b, h); v.mb[c].tick(l, l2, b2, h2); return l2;
+                            case 1: v.ma[c].tick(z, l, b, h); return l;
+                            case 2: v.ma[c].tick(z, l, b, h); return b;
+                            case 3: v.ma[c].tick(z, l, b, h); return h;
+                            case 4: v.ma[c].tick(z, l, b, h); v.mb[c].tick(l, l2, b2, h2); return l2 + h2;
+                            case 5: v.ma[c].tick(z, l, b, h); return l + h;
+                            case 6: v.ma[c].tick(z, l, b, h); v.mb[c].tick(l + h, l2, b2, h2); return l2 + h2;
+                            default: return z;
+                        }
+                    };
                     if (bits < 15.9f) y = std::round(y * q) / q;
                     switch (chain) { case 0: y = mmf(bw(od(y))); break; case 1: y = bw(mmf(od(y))); break; case 2: y = mmf(od(bw(y))); break;
                                      case 3: y = od(mmf(bw(y))); break; case 4: y = bw(od(mmf(y))); break; default: y = od(bw(mmf(y))); }
@@ -546,10 +771,31 @@ struct Engine {
                 }
                 if (srr > 1) { if (++v.srrCnt >= srr) { v.srrCnt = 0; v.srrHold[0] = x[0]; v.srrHold[1] = x[1]; } x[0] = v.srrHold[0]; x[1] = v.srrHold[1]; }
                 const float w = (float)i / (float)m;
-                oL[o + i] += x[0] * (gl0 + (gl - gl0) * w); oR[o + i] += x[1] * (gr0 + (gr - gr0) * w);
+                oL[ck + i] += x[0] * (gl0 + (gl - gl0) * w); oR[ck + i] += x[1] * (gr0 + (gr - gr0) * w);
             }
+            if (gmode >= 4) { v.prevPos[0] = tPos[0]; v.prevPos[1] = tPos[1]; v.prevLev[0] = tLev[0]; v.prevLev[1] = tLev[1]; v.prevMix = wMix; v.prevDt = wDt; }
             if (!v.active) return;
         }
+    }
+
+    // Wavefinder / Waveswarmer animation: returns 0..1. One-shots restart with each note; loops follow the tempo.
+    float runAnim(Voice::Anim& a, int shape, float spd, int n, const Wavetable* other, float otherPos) {
+        float x;
+        if (shape <= 4) {
+            const float dur = 20.0f * std::pow(0.0005f, spd / 127.0f);
+            a.t += (float)n / sr; const float u = std::min(1.0f, a.t / std::max(dur, 1e-3f));
+            switch (shape) { case 0: x = (std::exp(-5 * u) - 0.006738f) / 0.993262f; break; case 1: x = 1 - u; break; case 2: x = u < 0.5f ? 2 * u : 2 - 2 * u; break;
+                             case 3: x = u; break; default: x = (std::exp(5 * u) - 1) / 147.413f; break; }
+        } else {
+            const int idx = std::max(0, std::min(17, (int)std::lround(spd / 127.0f * 17.0f)));
+            const float hz = curBpm / 60.0f / kAnimBeats[idx];
+            float np = a.ph + hz * (float)n / sr; if (np >= 1) { np -= std::floor(np); a.r0 = a.r1; a.r1 = rng.next(); } a.ph = np;
+            const float p = a.ph;
+            switch (shape) { case 5: x = 1 - p; break; case 6: x = p < 0.5f ? 2 * p : 2 - 2 * p; break; case 7: x = p < 0.5f ? 1.0f : 0.0f; break; case 8: x = p; break;
+                             case 9: x = a.r0 + (a.r1 - a.r0) * p * p * (3 - 2 * p); break; case 10: x = a.r1; break;
+                             default: x = other ? 0.5f + 0.5f * other->read(std::min(6, other->nLev - 1), clampf(otherPos, 0, 1) * (float)(other->frames - 1), p) : 0.5f; break; }
+        }
+        a.out = x; return x;
     }
 
     // ---------------- sequencer ----------------

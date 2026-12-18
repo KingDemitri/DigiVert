@@ -26,6 +26,13 @@ enum P : int {
     POLY, PMODE, REUSE, OCT, CHAIN, EMODE, LEVEL, VCURV,
     // stage 2: machines (appended; ids are saved by name)
     MACH, SLOT, BARS, SEG, SMOD, SLICE, SLEN, GRID, VIBR, VSPD, VFAD, ALGO, SYNC, STRC, SROUT, CHOKE,
+    // stage 3: synth machines (appended)
+    DENS, GSIZ, GPOS, SCAN, GSPR, GPAN, GAMT, GDIR, GFAD, GSHP, GMOD,          // Grainer
+    LOG, LOF, HIF, HIG, MTYP, FSPR,                                          // machine filter (Grainer, Stretcher) + frequency spread
+    O1LV, O1PS, WT1, O1SP, O1AL, O1AP, O1AN,                                 // wavetable osc 1 (Wavefinder) / main osc (Waveswarmer)
+    O2DT, O2LV, O2PS, WT2, O2SP, O2AL, O2AP, O2AN,                           // Wavefinder osc 2
+    WMIX, WDTN, MOCT, WRTG, AMIX, ADTN, NLEV, NCOL, PHAS, NMOD,              // Waveswarmer
+    UNI, UDTN, USPR, OPHS,                                                   // unison + osc phase (TRACK SETUP)
     NUM_P
 };
 
@@ -121,7 +128,7 @@ inline const ParamDef kParams[NUM_P] = {
     {"level","LEVEL",0,127,100,PG_SETUP,false,"Track level (mixer fader)."},
     {"vcurv","VEL>VOL",0,4,2,PG_SETUP,true,"How velocity sets volume: off, log, linear, exponential, exp 2."},
 
-    {"mach","MACHINE",0,8,0,PG_SRC,true,"Source machine: how this track plays its sample (Single Player, Multi Player, Subtracks, Repitch, Werp, Stretch, Stretcher, Slice, Grid)."},
+    {"mach","MACHINE",0,11,0,PG_SRC,true,"Source machine: how this track plays its sample (Single Player, Multi Player, Subtracks, Repitch, Werp, Stretch, Stretcher, Slice, Grid)."},
     {"slot","SAMPLE",0,127,1,PG_SRC,true,"Which sample from the project's sample pool this track plays. Lock it on a step to play a different sample on that step (a sample lock). 0 = off."},
     {"bars","BARS",0,13,4,PG_SRC,true,"How long the sample (start to end) lasts, in bars at the current tempo. The machine speeds it up or slows it down to fit."},
     {"seg","SEG",0,127,64,PG_SRC,false,"Werp segment size: the sample is cut into segments of this size. Higher = bigger, fewer segments (smoother); lower = smaller, buzzier."},
@@ -137,6 +144,53 @@ inline const ParamDef kParams[NUM_P] = {
     {"strc","STRC",0,127,106,PG_SRC,false,"Stretcher speed. SYNC OFF: free speed from 1/32x to 2x. SYNC on: steps through x1/8, x1/4, x1/2, x1 and x2 of the synced length."},
     {"srout","S.ROUT",0,3,0,PG_FX,true,"Subtrack routing into the track's insert effects: FX 1+2, FX 2 only, NO FX, or OFF (only what goes to the sends is heard)."},
     {"choke","CHOKE",0,2,0,PG_SETUP,true,"Subtrack choke group A or B: playing one subtrack in a group cuts off the others in that group (like an open and closed hi-hat)."},
+
+    {"dens","DENS",0,127,64,PG_SRC,false,"Grain density. RAND mode: the chance that each grain plays. SYNC mode: how often grains start, as a note value at the project tempo. OSC mode: how much grains overlap (0 = all together, 64 = about half, 127 = one after another)."},
+    {"gsiz","SIZE",0,127,80,PG_SRC,false,"Grain size: how much of the sample each grain plays, from 10 ms (buzzy, tonal) to 2 seconds (whole phrases)."},
+    {"gpos","POS",0,127,0,PG_SRC,false,"Where in the sample the grains start (0 = the beginning, 127 = the end)."},
+    {"scan","SCAN",-64,63,32,PG_SRC,false,"How fast the grain start point moves through the sample, and which way. 32 = normal speed, 8 = a quarter (stretches the sound out), 0 = frozen, negative = backwards. It wraps around at the ends."},
+    {"gspr","SPRD",0,127,0,PG_SRC,false,"Position spread: each grain starts somewhere random around POS. 0 = all at POS, 127 = anywhere in the sample."},
+    {"gpan","PAN",0,127,0,PG_SRC,false,"Pan spread: places each grain at a random point in the stereo field. 0 = all centred."},
+    {"gamt","AMNT",1,8,8,PG_SRC,true,"Grain amount: how many grains each voice can play at once (1 to 8)."},
+    {"gdir","DIR",0,100,100,PG_SRC,true,"Direction: the share of grains that play forwards. 100 = all forwards, 0 = all reversed, 50 = half and half at random."},
+    {"gfad","FADE",0,127,127,PG_SRC,false,"Window fade: how much of each grain fades in and out. 0 = no fades (clicky, gritty), 127 = the whole grain is faded (smooth). Works with SHAP."},
+    {"gshp","SHAP",0,127,64,PG_SRC,false,"Window shape: 0 = quick fade-in and long fade-out (plucky), 64 = even (triangle), 127 = slow fade-in and quick fade-out (sounds reversed)."},
+    {"gmod","MODE",0,2,2,PG_SRC,true,"Grain play mode. RAND: grains pop up at random around POS (pads, textures). SYNC: grains start on a tempo grid (rhythmic stutters). OSC: grains overlap evenly for a smooth, continuous sound (stretched vocals, drones)."},
+    {"log","LO.G",-64,63,0,PG_FLTR,false,"Low shelf gain: turns up (right) or down (left) everything below LO.F."},
+    {"lof","LO.F",0,127,40,PG_FLTR,false,"Low shelf frequency."},
+    {"hif","HI.F",0,127,100,PG_FLTR,false,"High shelf frequency."},
+    {"hig","HI.G",-64,63,0,PG_FLTR,false,"High shelf gain: turns up (right) or down (left) everything above HI.F."},
+    {"mtyp","TYPE",0,7,0,PG_FLTR,true,"Filter type: low-pass 4-pole (steep), low-pass 2-pole, band-pass, high-pass, low-pass with a notch above it, notch, double notch, or off."},
+    {"fspr","SPRD",-64,63,0,PG_FLTR,false,"Frequency spread: moves the filter cutoff down in the left channel and up in the right (or the other way when negative), for a wider sound."},
+    {"o1lv","LEV",0,127,100,PG_SRC,false,"Level of oscillator 1."},
+    {"o1ps","POS",0,127,0,PG_SRC,false,"Wavetable position: which wave of the table plays. Moving it blends smoothly from one wave into the next."},
+    {"wt1","TABLE",0,127,1,PG_SRC,true,"Which wavetable from the project's wavetable pool this oscillator plays (0 = off). Lock it on a step to change the table on that step. Slots 1-8 hold the built-in tables; load your own on the WAVE page."},
+    {"o1sp","SPD",0,127,64,PG_SRC,false,"Speed of this oscillator's animation (ANIM). One-shot shapes: higher = shorter. Looping shapes, RANDOM and S&H: higher = faster, snapped to beat divisions of the tempo."},
+    {"o1al","A.LEV",-64,63,0,PG_SRC,false,"How much the animation moves this oscillator's level (negative turns it down instead of up)."},
+    {"o1ap","A.POS",-64,63,0,PG_SRC,false,"How much the animation moves the wavetable position. 0 = only POS plays; positive adds the movement to POS, negative subtracts it."},
+    {"o1an","ANIM",0,11,0,PG_SRC,true,"Animation shape: the built-in modulator that moves position and level. Five one-shots that restart on every note (exp down, ramp down, triangle, ramp up, exp up), four tempo-synced loops (ramp down, triangle, square, ramp up), smooth random, sample and hold, or the waveform of the other oscillator's table played slowly as a loop."},
+    {"o2dt","DTUN",-12,12,0,PG_SRC,false,"Detune of oscillator 2 against oscillator 1, in semitones (fine values in between are allowed: drag with Shift)."},
+    {"o2lv","LEV",0,127,0,PG_SRC,false,"Level of oscillator 2 (0 = off)."},
+    {"o2ps","POS",0,127,0,PG_SRC,false,"Wavetable position of oscillator 2."},
+    {"wt2","TABLE",0,127,2,PG_SRC,true,"Which wavetable oscillator 2 plays (0 = off). Can be locked per step."},
+    {"o2sp","SPD",0,127,64,PG_SRC,false,"Speed of oscillator 2's animation."},
+    {"o2al","A.LEV",-64,63,0,PG_SRC,false,"How much the animation moves oscillator 2's level."},
+    {"o2ap","A.POS",-64,63,0,PG_SRC,false,"How much the animation moves oscillator 2's wavetable position."},
+    {"o2an","ANIM",0,11,0,PG_SRC,true,"Animation shape for oscillator 2 (the last shape uses oscillator 1's table as the loop)."},
+    {"wmix","MIX",0,127,64,PG_SRC,false,"Balance between the main oscillator and the six detuned swarm copies. 0 = main only, 127 = about equal."},
+    {"wdtn","DTUN",0,127,40,PG_SRC,false,"How far apart the swarm copies are detuned. Low = slow chorus-like beating, high = wide and dissonant."},
+    {"moct","M.OCT",-2,0,0,PG_SRC,true,"Drops the main oscillator one or two octaves under the swarm, for weight. The swarm stays where it is."},
+    {"wrtg","RTRG",0,3,0,PG_SRC,true,"Which oscillators restart their waveform on each note: OFF (none: every note sounds slightly different), MAIN, SWARM, or ON (all: punchy and identical every time)."},
+    {"amix","A.MIX",-64,63,0,PG_SRC,false,"How much the animation moves MIX."},
+    {"adtn","A.DTN",-64,63,0,PG_SRC,false,"How much the animation moves DTUN."},
+    {"nlev","NLEV",0,127,0,PG_SRC,false,"Noise level: white noise added to the sound."},
+    {"ncol","NCOL",-64,63,0,PG_SRC,false,"Noise colour: left darkens the noise with a low-pass, right thins it with a high-pass."},
+    {"phas","PHAS",0,127,0,PG_SRC,false,"Slow, smooth phase movement of each swarm copy, so the swarm keeps shifting even with little detune."},
+    {"nmod","NMOD",0,127,0,PG_SRC,false,"Noise modulation: noise wobbles the pitch of the swarm copies, from a light shimmer to a rough, breathy buzz."},
+    {"uni","UNISON",1,8,1,PG_SETUP,true,"Unison: how many voices play each note (1 = off). Works on Single Player, Multi Player, Wavefinder and Waveswarmer. Uses more CPU."},
+    {"udtn","U.DTUN",0,127,20,PG_SETUP,false,"How much the unison voices are detuned from each other (up to half a semitone either way)."},
+    {"uspr","U.SPRD",0,127,64,PG_SETUP,false,"How far the unison voices are spread across the stereo field."},
+    {"ophs","OSC PH",0,1,0,PG_SETUP,true,"Wavefinder oscillator phase. RESET: the waveform starts from the same point on every note (consistent attack). RAND: it starts at a random point, so repeated notes vary slightly."},
 };
 
 // UI pages: each subpage = 8 knobs A..H (-1 = empty)
@@ -144,13 +198,13 @@ struct SubPage { const char* title; int knob[8]; };
 inline const SubPage kPages[][3] = {
     /*TRIG*/ {{"TRIG", {NOTE, VEL, LEN, PROB, PORT, PTIM, -1, -1}}, {nullptr,{}}, {nullptr,{}}},
     /*SRC*/  {{"SRC", {TUNE, PLAY, XFAD, SLOT, STRT, LSTR, LEND, ENDP}}, {"WAVE", {-1, -1, -1, -1, -1, -1, -1, -1}}, {nullptr,{}}},
-    /*FLTR*/ {{"FLTR 1", {FATK, FDEC, FSUS, FREL, FREQ, RESO, FTYP, FENV}}, {"FLTR 2", {FDEL, KEYT, BASE, WDTH, -1, -1, -1, -1}}, {nullptr,{}}},
+    /*FLTR*/ {{"FLTR 1", {FATK, FDEC, FSUS, FREL, FREQ, RESO, FTYP, FENV}}, {"FLTR 2", {FDEL, FSPR, KEYT, BASE, WDTH, -1, -1, -1}}, {nullptr,{}}},
     /*AMP*/  {{"AMP", {AATK, AHLD, ADEC, ASUS, AREL, OVER, PAN, VOL}}, {nullptr,{}}, {nullptr,{}}},
     /*FX*/   {{"FX 1", {F1A, F1B, F1C, F1D, F1E, F1F, F1G, F1H}}, {"FX 2", {F2A, F2B, F2C, F2D, F2E, F2F, F2G, F2H}},
               {"ROUTING", {SND1, SND2, SND3, ROUT, BR, SRR, FX1T, FX2T}}},
     /*MOD*/  {{"LFO 1", {L1SPD, L1MUL, L1FAD, L1DST, L1WAV, L1SPH, L1MOD, L1DEP}}, {"LFO 2", {L2SPD, L2MUL, L2FAD, L2DST, L2WAV, L2SPH, L2MOD, L2DEP}},
               {"MOD ENV", {MATK, MDEC, MSUS, MREL, MRST, MDST, MDEP, -1}}},
-    /*SETUP*/{{"SETUP", {POLY, PMODE, REUSE, OCT, CHAIN, EMODE, LEVEL, VCURV}}, {nullptr,{}}, {nullptr,{}}},
+    /*SETUP*/{{"SETUP", {POLY, PMODE, REUSE, OCT, CHAIN, EMODE, LEVEL, VCURV}}, {"SETUP 2", {UNI, UDTN, USPR, OPHS, -1, -1, -1, -1}}, {nullptr,{}}},
 };
 
 // ---- insert / send FX machines (stage 1 set; the full Tonverk library lands in stage 4)
@@ -177,8 +231,8 @@ inline const int kMult[12] = {1,2,4,8,16,32,64,128,256,512,1024,2048};
 inline const char* kVcurveNames[5] = {"OFF","LOG","LIN","EXP","EXP 2"};
 
 // ---- source machines (stage 2)
-enum Machine { M_SINGLE, M_MULTI, M_SUB, M_REPITCH, M_WERP, M_STRETCH, M_STRETCHER, M_SLICE, M_GRID, M_COUNT };
-inline const char* kMachNames[M_COUNT] = {"SINGLE PLAYER","MULTI PLAYER","SUBTRACKS","REPITCH","WERP","STRETCH","STRETCHER","SLICE","GRID"};
+enum Machine { M_SINGLE, M_MULTI, M_SUB, M_REPITCH, M_WERP, M_STRETCH, M_STRETCHER, M_SLICE, M_GRID, M_GRAINER, M_WAVEFINDER, M_WAVESWARMER, M_COUNT };
+inline const char* kMachNames[M_COUNT] = {"SINGLE PLAYER","MULTI PLAYER","SUBTRACKS","REPITCH","WERP","STRETCH","STRETCHER","SLICE","GRID","GRAINER","WAVEFINDER","WAVESWARMER"};
 inline const char* kMachHelp[M_COUNT] = {
     "Single Player: plays one sample forward, reversed or looped, up to 8 voices.",
     "Multi Player: plays a multisampled instrument (key zones, velocity layers, round robin). Load an SFZ file or a folder of samples named by note (for example Piano_C3.wav).",
@@ -189,7 +243,23 @@ inline const char* kMachHelp[M_COUNT] = {
     "Stretcher (Tonverk): mono time-stretch with three algorithms (RPTCH, BEAT, TONAL), synced to steps or free.",
     "Slice (Digitakt): plays slices you set yourself (WAVE page: make a grid, with optional transient detection, then drag the markers).",
     "Grid (Digitakt): cuts the sample into GRID equal slices and plays the one SLICE picks (or the played note).",
+    "Grainer (Tonverk): cuts the sample into tiny grains and plays up to 8 at once per voice, at random, on a tempo grid, or overlapped like an oscillator. Has its own shelf EQ and filter page.",
+    "Wavefinder (Tonverk): two wavetable oscillators (OSC 1 and OSC 2 pages), each with its own table, position, level and animation shape.",
+    "Waveswarmer (Tonverk): one wavetable oscillator plus a swarm of six detuned copies, with noise, a sub-octave option and an animation shape.",
 };
+inline bool isWtMachine(int m) { return m == M_WAVEFINDER || m == M_WAVESWARMER; }
+inline bool hasMachFilter(int m) { return m == M_GRAINER || m == M_STRETCHER; }
+inline bool hasUnison(int m) { return m == M_SINGLE || m == M_MULTI || m == M_WAVEFINDER || m == M_WAVESWARMER; }
+inline const char* kGmodNames[3] = {"RAND","SYNC","OSC"};
+inline const char* kMtypNames[8] = {"LP 4","LP 2","BP 2","HP 2","LP NOTCH","NOTCH 1","NOTCH 2","OFF"};
+inline const char* kAnimNames[12] = {"EXP DN 1","RAMP DN 1","TRI 1","RAMP UP 1","EXP UP 1","RAMP DN","TRI","SQUARE","RAMP UP","RANDOM","S&H","TABLE"};
+inline const char* kRtrgNames[4] = {"OFF","MAIN","SWARM","ON"};
+// Grainer SYNC divisions, in sequencer steps (16ths) between grains: slow to fast
+inline const float kGrainDiv[16] = {16, 12, 8, 6, 4, 3, 2, 1.5f, 1, 0.75f, 0.5f, 1.0f / 3, 0.25f, 1.0f / 6, 0.125f, 1.0f / 16};
+inline const char* kGrainDivNames[16] = {"1/1","3/4","1/2","3/8","1/4","3/16","1/8","3/32","1/16","3/64","1/32","1/48","1/64","1/96","1/128","1/256"};
+// animation loop lengths, in beats per cycle: slow to fast
+inline const float kAnimBeats[18] = {16, 12, 8, 6, 4, 3, 2, 1.5f, 1, 0.75f, 2.0f / 3, 0.5f, 0.375f, 1.0f / 3, 0.25f, 1.0f / 6, 0.125f, 1.0f / 16};
+inline const char* kAnimBeatNames[18] = {"4 bars","3 bars","2 bars","6 beats","1 bar","3 beats","2 beats","3/8","1/4","3/16","1/4T","1/8","3/32","1/8T","1/16","1/16T","1/32","1/64"};
 inline const float kBars[14] = {1.0f/16, 1.0f/8, 0.25f, 0.5f, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32};
 inline const char* kBarsNames[14] = {"1/16","1/8","1/4","1/2","1","2","3","4","6","8","12","16","24","32"};
 inline const char* kSmodNames[4] = {"FWD","REV","FWD LOOP","REV LOOP"};
@@ -197,6 +267,7 @@ inline const char* kAlgoNames[3] = {"RPTCH","BEAT","TONAL"};
 inline const char* kSroutNames[4] = {"FX 1+2","FX 2","NO FX","OFF"};
 inline const char* kChokeNames[3] = {"NONE","A","B"};
 inline const char* kRrNames[5] = {"FWD","PING-PONG","REV","RANDOM","RND NO REP"};
+constexpr int WTPOOL = 128, NUM_FACTORY_WT = 8;
 constexpr int POOL = 128, NUM_SUB = 8, MAX_SLICES = 64;
 // subtrack notes over MIDI (Tonverk): C D E F G A B C from middle C
 inline const int kSubNotes[8] = {60, 62, 64, 65, 67, 69, 71, 72};
@@ -219,9 +290,21 @@ inline const int* srcKnobs(int m) {
         /*STRETCHER*/{TUNE, PLAY, ALGO, SLOT, STRT, ENDP, SYNC, STRC},
         /*SLICE*/    {TUNE, PLAY, XFAD, SLOT, SLICE, SLEN, -1, SLEV},
         /*GRID*/     {TUNE, PLAY, XFAD, SLOT, SLICE, SLEN, GRID, SLEV},
+        /*GRAINER*/  {TUNE, DENS, GSIZ, SLOT, GPOS, SCAN, GSPR, GPAN},
+        /*WAVEFIND*/ {TUNE, O1LV, O1PS, WT1, O1SP, O1AL, O1AP, O1AN},
+        /*WAVESWARM*/{TUNE, WMIX, O1PS, WT1, O1SP, WDTN, O1AP, O1AN},
     };
     return k[m < 0 || m >= M_COUNT ? 0 : m];
 }
+// second SRC page (synth machines), nullptr = none
+inline const int* srcKnobs2(int m) {
+    static const int g[8] = {GAMT, GDIR, GFAD, GSHP, GMOD, -1, -1, -1};
+    static const int f[8] = {O2DT, O2LV, O2PS, WT2, O2SP, O2AL, O2AP, O2AN};
+    static const int w[8] = {MOCT, WRTG, AMIX, ADTN, NLEV, NCOL, PHAS, NMOD};
+    return m == M_GRAINER ? g : m == M_WAVEFINDER ? f : m == M_WAVESWARMER ? w : nullptr;
+}
+// FLTR page for the machines with their own filter (Grainer, Stretcher)
+inline const int kMachFltKnobs[8] = {LOG, LOF, HIF, HIG, FREQ, RESO, MTYP, FSPR};
 
 // Track kinds
 enum TrackKind { TK_AUDIO, TK_BUS, TK_SEND, TK_MIX };

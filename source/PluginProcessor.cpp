@@ -20,6 +20,7 @@ DigivertProcessor::DigivertProcessor()
     for (auto& p : playStep) p.store(-1);
     starterPattern(uiPat);
     for (int t = 0; t < 8; ++t) useKitSample(t);
+    for (int k = 0; k < NUM_FACTORY_WT; ++k) setWt(k + 1, "fac:" + juce::String(k), factoryWavetable(k), kFactoryWtNames[k]);
     midiScratch.resize(1024);
     startTimer(100);
 }
@@ -144,8 +145,49 @@ juce::String DigivertProcessor::sampleName(int t) const {
     const int m = engine.machineOf(t);
     const juce::ScopedLock l(stateLock);
     if (m == M_MULTI || m == M_SUB) return insts[t].empty() ? juce::String("(no instrument)") : insts[t].name;
+    if (isWtMachine(m)) { const int w = (int)std::round(engine.base[t][WT1].load()); return w > 0 && w < WTPOOL && wtNames[w].isNotEmpty() ? wtNames[w] : juce::String("(no table)"); }
     const int slot = (int)std::round(engine.base[t][SLOT].load());
     return slot > 0 && slot < POOL ? (poolNames[slot].isEmpty() ? juce::String("(empty slot)") : poolNames[slot]) : juce::String("OFF");
+}
+
+// ---------------- wavetables ----------------
+WtPtr DigivertProcessor::readWavetable(const juce::String& key) {
+    if (key.startsWith("fac:")) return factoryWavetable(juce::jlimit(0, NUM_FACTORY_WT - 1, key.substring(4).getIntValue()));
+    const bool gen = key.startsWith("gen:"); const juce::File f(gen ? key.substring(4) : key);
+    std::unique_ptr<juce::AudioFormatReader> r(formats.createReaderFor(f));
+    if (!r || r->lengthInSamples < 4) return nullptr;
+    const int len = (int)std::min<juce::int64>(r->lengthInSamples, (juce::int64)(r->sampleRate * 60));
+    juce::AudioBuffer<float> b((int)std::max(1u, std::min<unsigned>(2, r->numChannels)), len);
+    r->read(&b, 0, len, 0, true, true);
+    std::vector<float> mono((size_t)len);
+    for (int i = 0; i < len; ++i) { float x = 0; for (int c = 0; c < b.getNumChannels(); ++c) x += b.getSample(c, i); mono[(size_t)i] = x / (float)b.getNumChannels(); }
+    const std::string name = f.getFileNameWithoutExtension().toStdString();
+    if (gen) return generateWavetable(mono, r->sampleRate, name);
+    int N; bool raw; wtNameInfo(name, N, raw);
+    return wavetableFromAudio(mono, N, raw, name);
+}
+
+void DigivertProcessor::setWt(int slot, const juce::String& key, WtPtr w, const juce::String& name) {
+    if (slot <= 0 || slot >= WTPOOL) return;
+    wtPaths[slot] = key; wtNames[slot] = name; engine.setWavetable(slot, std::move(w));
+}
+
+int DigivertProcessor::loadWavetable(int track, const juce::File& f, int osc, int lockStep, bool generate) {
+    if (track < 0 || track >= 8 || !f.existsAsFile()) return 0;
+    const juce::String key = (generate ? "gen:" : "") + f.getFullPathName();
+    int slot = 0;
+    { const juce::ScopedLock l(stateLock); for (int k = 1; k < WTPOOL; ++k) if (wtPaths[k] == key) { slot = k; break; } }
+    if (!slot) {
+        auto w = readWavetable(key); if (!w) return 0;
+        const juce::ScopedLock l(stateLock);
+        for (int k = NUM_FACTORY_WT + 1; k < WTPOOL && !slot; ++k) if (wtPaths[k].isEmpty()) slot = k;
+        if (!slot) slot = juce::jlimit(1, WTPOOL - 1, (int)std::round(engine.base[track][osc ? WT2 : WT1].load()));   // pool full: replace this oscillator's table
+        setWt(slot, key, w, (generate ? "~" : "") + f.getFileNameWithoutExtension());
+    }
+    const int prm = osc ? WT2 : WT1;
+    if (lockStep >= 0) { auto& st = uiPat.t[track].steps[lockStep]; if (st.empty()) st.kind = 2; st.setLock(prm, (float)slot); patternChanged(); }
+    else engine.base[track][prm].store((float)slot);
+    return slot;
 }
 
 // ---------------- instruments ----------------
@@ -360,7 +402,7 @@ static void decodeSlices(SliceSet& ss, const juce::String& s) {
 }
 
 juce::String DigivertProcessor::stateString() {
-    juce::XmlElement x("DIGIVERT"); x.setAttribute("version", 2);
+    juce::XmlElement x("DIGIVERT"); x.setAttribute("version", 3);
     auto* ps = x.createNewChildElement("PARAMS");
     for (int t = 0; t < NUM_TRACKS; ++t) {
         juce::String s;
@@ -383,6 +425,8 @@ juce::String DigivertProcessor::stateString() {
     auto* pool = x.createNewChildElement("POOL");
     const juce::ScopedLock l(stateLock);
     for (int k = 1; k < POOL; ++k) if (poolPaths[k].isNotEmpty()) pool->setAttribute("p" + juce::String(k), poolPaths[k]);
+    auto* wtp = x.createNewChildElement("WTPOOL");
+    for (int k = 1; k < WTPOOL; ++k) if (wtPaths[k].isNotEmpty()) wtp->setAttribute("p" + juce::String(k), wtPaths[k]);
     for (int t = 0; t < 8; ++t) {
         const auto& sp = insts[t]; if (sp.empty()) continue;
         auto* ie = x.createNewChildElement("INST"); ie->setAttribute("t", t); ie->setAttribute("name", sp.name); ie->setAttribute("sub", sp.subtracks ? 1 : 0);
@@ -436,6 +480,20 @@ void DigivertProcessor::applyStateString(const juce::String& str, bool includeUi
         else if (path.startsWith("kit:")) { const int w = path.substring(4).getIntValue(); const juce::ScopedLock l(stateLock); setPool(k, path, makeKitSample(juce::jlimit(0, 7, w), engine.sr), kKitNames[juce::jlimit(0, 7, w)]); }
         else if (auto s = readSample(path)) { const juce::ScopedLock l(stateLock); setPool(k, path, s, juce::File(path).getFileNameWithoutExtension()); }
         else { const juce::ScopedLock l(stateLock); setPool(k, path, nullptr, "MISSING: " + juce::File(path).getFileName()); }
+    }
+    // wavetable pool (projects from before stage 3 get the built-in tables in slots 1-8)
+    juce::String wantWt[WTPOOL];
+    if (auto* wp = x->getChildByName("WTPOOL")) for (int k = 1; k < WTPOOL; ++k) wantWt[k] = wp->getStringAttribute("p" + juce::String(k));
+    else for (int k = 0; k < NUM_FACTORY_WT; ++k) wantWt[k + 1] = "fac:" + juce::String(k);
+    for (int k = 1; k < WTPOOL; ++k) {
+        const auto& key = wantWt[k];
+        { const juce::ScopedLock l(stateLock); if (key == wtPaths[k]) continue; }
+        if (key.isEmpty()) { const juce::ScopedLock l(stateLock); setWt(k, {}, nullptr, {}); continue; }
+        auto w = readWavetable(key);
+        juce::String nm = key.startsWith("fac:") ? juce::String(kFactoryWtNames[juce::jlimit(0, NUM_FACTORY_WT - 1, key.substring(4).getIntValue())])
+                        : (key.startsWith("gen:") ? "~" : "") + juce::File(key.startsWith("gen:") ? key.substring(4) : key).getFileNameWithoutExtension();
+        if (!w) nm = "MISSING: " + nm;
+        const juce::ScopedLock l(stateLock); setWt(k, key, w, nm);
     }
     // instruments
     InstSpec specs[8];
@@ -496,6 +554,7 @@ juce::uint64 DigivertProcessor::stateHash() {
         const auto* w = reinterpret_cast<const juce::uint64*>(&uiPat); const size_t nw = sizeof(Pattern) / 8;
         for (size_t i = 0; i < nw; ++i) { h ^= w[i] + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2); } }
     { const juce::ScopedLock l(stateLock); for (auto& s : poolPaths) mix(s.toRawUTF8(), s.getNumBytesAsUTF8());
+      for (auto& s : wtPaths) mix(s.toRawUTF8(), s.getNumBytesAsUTF8());
       for (auto& sp : insts) { const auto ss = specString(sp); mix(ss.toRawUTF8(), ss.getNumBytesAsUTF8()); } }
     return h;
 }

@@ -179,6 +179,49 @@ int main(int argc, char** argv) {
         p->undo(); CHECK((int)p->getParam(7, dv::MACH) == dv::M_SINGLE, "undo a machine change");
         p->redo(); CHECK((int)p->getParam(7, dv::MACH) == dv::M_GRID, "redo a machine change");
 
+        // ---- stage 3: wavetables
+        CHECK(p->wtName(1) == "Basic Shapes" && p->wtTable(8) != nullptr && p->wtTable(9) == nullptr, "built-in wavetables fill slots 1-8");
+        {   // a 4-wave table file, 256 samples per wave, named the Tonverk way
+            const File wf = dir.getChildFile("four_wt256.wav"); wf.deleteFile(); AudioBuffer<float> b(1, 1024);
+            for (int k = 0; k < 4; ++k) for (int i = 0; i < 256; ++i) b.setSample(0, k * 256 + i, (float)std::sin(2 * MathConstants<double>::pi * (k + 1) * i / 256.0) * 0.7f);
+            { std::unique_ptr<OutputStream> os = wf.createOutputStream(); if (auto w = WavAudioFormat().createWriterFor(os, AudioFormatWriterOptions{}.withSampleRate(48000).withNumChannels(1).withBitsPerSample(24))) w->writeFromAudioSampleBuffer(b, 0, 1024); }
+            p->setParam(2, dv::MACH, dv::M_WAVEFINDER);
+            const int ws = p->loadWavetable(2, wf, 0); auto tb = p->wtTable(ws);
+            CHECK(ws == 9 && tb && tb->frames == 4 && (int)p->getParam(2, dv::WT1) == ws, "a _wt256 file loads as a 4-wave table into a free slot");
+            // wave 3 of that table is the 3rd harmonic: count zero crossings of the stored wave
+            int zc = 0; for (int i = 0; i < 512; ++i) { const float a = tb->read(0, 2.0f, i / 512.0f), c2 = tb->read(0, 2.0f, (i + 1) / 512.0f); if ((a < 0) != (c2 < 0)) ++zc; }
+            CHECK(zc >= 5 && zc <= 7, "wave 3 of the file is read as its own cycle");
+            const int ws2 = p->loadWavetable(2, wf, 1, 5); CHECK(ws2 == ws && p->uiPat.t[2].steps[5].findLock(dv::WT2) != nullptr, "loading onto osc 2 with a step selected makes a table lock (same slot reused)");
+            // generator: a 220 Hz sine recording becomes a sine-like table
+            const File sf = writeSine(dir, "tone.wav", 220.0, 1.0);
+            const int gs = p->loadWavetable(2, sf, 0, -1, true); auto gt = p->wtTable(gs);
+            double h1 = 0, rest = 0; if (gt) { std::vector<std::complex<double>> sp(2048); for (int i = 0; i < 2048; ++i) sp[(size_t)i] = gt->read(0, 30.0f, i / 2048.0f);
+                dv::fft(sp, false); h1 = std::norm(sp[1]); for (int k = 2; k < 1024; ++k) rest += std::norm(sp[(size_t)k]); }
+            std::printf("  generated table: %d waves, harmonic 1 share %.3f\n", gt ? gt->frames : 0, h1 / (h1 + rest + 1e-12));
+            CHECK(gt && gt->frames == 64 && h1 / (h1 + rest + 1e-12) > 0.98 && p->wtName(gs).startsWith("~"), "MAKE FROM SAMPLE turns a sine recording into a clean 64-wave table");
+            // it plays: note A4 on the generated table
+            { MidiBuffer m; m.addEvent(MidiMessage::allNotesOff(3), 0); m.addEvent(MidiMessage::noteOn(3, 69, (uint8)110), 1); Head h4; h4.playing = false; p->setPlayHead(&h4);
+              auto bb = capture(*p, h4, 0.4, &m); const double f = peakFreq(bb, 48000, 4000, 12000); std::printf("  wavefinder on generated table: %.0f Hz\n", f);
+              CHECK(std::fabs(f - 440) < 4, "a track plays the generated table at the note's pitch"); p->setPlayHead(&h2); }
+            // project round trip with wavetables (and a generated one is rebuilt from its recording)
+            MemoryBlock mw; p->getStateInformation(mw);
+            auto q2 = std::make_unique<DigivertProcessor>(); q2->prepareToPlay(48000, 512); q2->setStateInformation(mw.getData(), (int)mw.getSize());
+            CHECK(q2->wtName(ws) == "four_wt256" && q2->wtTable(ws) && q2->wtTable(ws)->frames == 4 && q2->wtName(gs) == p->wtName(gs) && q2->wtTable(gs) && (int)q2->getParam(2, dv::WT1) == gs, "wavetable pool round-trips");
+            // a stage 2 project (no wavetable pool) gets the built-in tables
+            juce::ValueTree root("DIGIVERT_STATE"); root.setProperty("engine", "<DIGIVERT version=\"2\"><PARAMS/></DIGIVERT>", nullptr);
+            MemoryBlock old2; { MemoryOutputStream mo(old2, false); root.writeToStream(mo); }
+            q2->setStateInformation(old2.getData(), (int)old2.getSize()); CHECK(q2->wtName(3) == "Vowels" && q2->wtTable(9) == nullptr, "stage 2 projects load with the built-in tables");
+            // undo a table load
+            for (int i = 0; i < 4; ++i) MessageManager::getInstance()->runDispatchLoopUntil(120);
+            const int beforeWt = (int)p->getParam(2, dv::WT1); p->setParam(2, dv::WT1, 4); p->noteUserActivity(); MessageManager::getInstance()->runDispatchLoopUntil(400);
+            p->undo(); CHECK((int)p->getParam(2, dv::WT1) == beforeWt, "undo a table change");
+            // the Grainer and Waveswarmer play through the plugin
+            p->setParam(2, dv::MACH, dv::M_WAVESWARMER); p->setParam(4, dv::MACH, dv::M_GRAINER);
+            { MidiBuffer m; m.addEvent(MidiMessage::noteOn(3, 60, (uint8)110), 1); m.addEvent(MidiMessage::noteOn(5, 60, (uint8)110), 1); Head h5; h5.playing = false; p->setPlayHead(&h5);
+              bool fin = true; const double pk = render(*p, h5, 1.0, 512, &m, &fin); std::printf("  swarm + grainer peak %.3f\n", pk);
+              CHECK(fin && pk > 0.02 && pk < 4, "waveswarmer and grainer play through the plugin"); p->setPlayHead(&h2); }
+        }
+
         // ---- editor: WAVE page, slices, subtracks; screenshots; real clicks land
         p->uiScale = 1.0f; std::unique_ptr<AudioProcessorEditor> edp(p->createEditor()); auto* ed = dynamic_cast<DigivertEditor*>(edp.get());
         edp->addToDesktop(0); edp->setVisible(true); MessageManager::getInstance()->runDispatchLoopUntil(200);
@@ -190,6 +233,16 @@ int main(int argc, char** argv) {
         ed->selectTrackPublic(3); ed->setPage(2, 0); ed->setSubSel(2); shot("subtracks_filter.png");
         ed->setPage(4, 2); shot("subtracks_routing.png");
         ed->selectTrackPublic(1); ed->setPage(1, 1); shot("wave_multi.png");
+        // stage 3 pages
+        p->setParam(2, dv::MACH, dv::M_WAVEFINDER); p->setParam(2, dv::O1PS, 70); p->setParam(2, dv::WT2, 5);
+        ed->selectTrackPublic(2); ed->setPage(1, 0); shot("wavefinder_osc1.png"); ed->setPage(1, 1); shot("wavefinder_osc2.png"); ed->setPage(1, 2); shot("wavefinder_wave.png");
+        CHECK(String(ed->subTitle(0)) == "OSC 1" && ed->waveSub() == 2, "wavefinder has OSC 1, OSC 2 and WAVE pages");
+        p->setParam(2, dv::MACH, dv::M_WAVESWARMER); ed->setPage(1, 0); shot("waveswarmer_src1.png"); ed->setPage(1, 1); shot("waveswarmer_src2.png"); ed->setPage(1, 2); shot("waveswarmer_wave.png");
+        p->setParam(2, dv::MACH, dv::M_GRAINER); p->loadSample(2, dir.getChildFile("loud.wav")); ed->setPage(1, 0); shot("grainer_src1.png"); ed->setPage(1, 1); shot("grainer_src2.png");
+        ed->setPage(1, 2); shot("grainer_wave.png"); ed->setPage(2, 0); shot("grainer_filter.png");
+        CHECK(ed->numSub() == 1, "grainer has a single FLTR page (its own filter)");
+        ed->setPage(6, 1); shot("setup2.png");
+        p->setParam(2, dv::MACH, dv::M_SINGLE);
         // clicks: page tab, machine menu, subtrack buttons, slice grid button, double-click split
         auto toEd = [&](Point<int> c) { return edp->getLocalPoint(nullptr, edp->localPointToGlobal(c.toFloat())); };
         (void)toEd;
@@ -222,13 +275,15 @@ int main(int argc, char** argv) {
         {   std::atomic<bool> run{true}; Head h3; h3.playing = true;
             std::thread audio([&] { AudioBuffer<float> b(p->getTotalNumOutputChannels(), 256); while (run) { MidiBuffer m; p->processBlock(b, m); h3.ppq += 0.01; std::this_thread::sleep_for(std::chrono::milliseconds(1)); } });
             p->setPlayHead(&h3); Random r(42); int clicks = 0;
-            for (int t = 0; t < 8; ++t) { p->setParam(t, dv::MACH, (float)(t + 1 < dv::M_COUNT ? t + 1 : 0)); }
+            const int machs[8] = {dv::M_MULTI, dv::M_SUB, dv::M_GRAINER, dv::M_WAVEFINDER, dv::M_WAVESWARMER, dv::M_SLICE, dv::M_STRETCHER, dv::M_GRID};
+            for (int t = 0; t < 8; ++t) p->setParam(t, dv::MACH, (float)machs[t]);
             for (int t = 0; t < 16; ++t) for (int pg = 0; pg < 7; ++pg) for (int sb = 0; sb < 3; ++sb) {
                 ed->selectTrackPublic(t); ed->setPage(pg, sb);
                 for (int k = 0; k < 6; ++k) { const Point<float> pt((float)r.nextInt(DigivertEditor::W), (float)r.nextInt(DigivertEditor::H));
                     if (pt.y < 60 && pt.x > 1000) continue;                // skip undo/redo/help (tested elsewhere)
                     if (Rectangle<float>(12, 690, 200, 34).contains(pt)) continue;   // LOAD (opens an OS file dialog)
                     if (Rectangle<float>(230, 352, 200, 36).contains(pt) && pg == 1 && sb == 1) continue; // LOAD INSTRUMENT
+                    if (Rectangle<float>(230, 352, 960, 36).contains(pt) && pg == 1 && sb == 2) continue; // LOAD TABLE / MAKE FROM SAMPLE
                     const int kind = r.nextInt(3);
                     if (kind == 0) click(*edp, pt); else if (kind == 1) click(*edp, pt, true);
                     else { mouse(*edp, pt, {}); mouse(*edp, pt, ModifierKeys::leftButtonModifier); mouse(*edp, pt.translated(0, -30), ModifierKeys::leftButtonModifier); mouse(*edp, pt.translated(0, -30), {}); }

@@ -46,6 +46,22 @@ struct SVF {
     void reset() { ic1 = ic2 = 0; }
 };
 
+// RBJ biquad (shelves). Transposed direct form II.
+struct Biquad {
+    float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+    void shelf(bool high, float hz, float sr, float db) {
+        hz = clampf(hz, 10.0f, sr * 0.45f); const float A = std::pow(10.0f, db / 40.0f), w = 2 * kPi * hz / sr, cw = std::cos(w), sw = std::sin(w);
+        const float al = sw / 2 * std::sqrt(2.0f), sA = 2 * std::sqrt(A) * al; float B0, B1, B2, A0, A1, A2;
+        if (!high) { B0 = A * ((A + 1) - (A - 1) * cw + sA); B1 = 2 * A * ((A - 1) - (A + 1) * cw); B2 = A * ((A + 1) - (A - 1) * cw - sA);
+                     A0 = (A + 1) + (A - 1) * cw + sA; A1 = -2 * ((A - 1) + (A + 1) * cw); A2 = (A + 1) + (A - 1) * cw - sA; }
+        else       { B0 = A * ((A + 1) + (A - 1) * cw + sA); B1 = -2 * A * ((A - 1) + (A + 1) * cw); B2 = A * ((A + 1) + (A - 1) * cw - sA);
+                     A0 = (A + 1) - (A - 1) * cw + sA; A1 = 2 * ((A - 1) - (A + 1) * cw); A2 = (A + 1) - (A - 1) * cw - sA; }
+        b0 = B0 / A0; b1 = B1 / A0; b2 = B2 / A0; a1 = A1 / A0; a2 = A2 / A0;
+    }
+    inline float tick(float x) { const float y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; if (!(std::fabs(z1) < 1e6f)) { z1 = z2 = 0; return 0; } return y; }
+    void reset() { z1 = z2 = 0; }
+};
+
 struct OnePole { float z = 0, a = 0; void setHz(float hz, float sr) { a = std::exp(-2.0f * kPi * clampf(hz, 1.0f, sr * 0.49f) / sr); }
     inline float lp(float x) { z = x + a * (z - x); return z; } inline float hp(float x) { return x - lp(x); } };
 

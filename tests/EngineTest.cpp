@@ -226,5 +226,92 @@ int main() {
       for (int b = 0; b < (int)(sr * 4 / B); ++b) e->process(out2, 8, B, h2, nullptr, 0);
       const double s2 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       std::printf("8 TONAL stretchers + FX: %.1f%% of one core\n", s2 / 4.0 * 100.0); }
+
+    // ================= stage 3: synth machines =================
+    {   auto e = std::make_unique<Engine>(); e->prepare(sr, B); solo(*e, 0);
+        for (int k = 0; k < NUM_FACTORY_WT; ++k) e->setWavetable(k + 1, factoryWavetable(k));
+        // a pure sine table for pitch checks
+        { std::vector<std::vector<float>> fr(1, std::vector<float>(2048)); for (int i = 0; i < 2048; ++i) fr[0][(size_t)i] = (float)std::sin(2 * M_PI * i / 2048.0);
+          e->setWavetable(20, makeWavetable(fr, false, "sine")); }
+        // Wavefinder: osc 1 on the sine table plays the note's pitch
+        freshTrack(*e, 0); e->base[0][MACH].store(M_WAVEFINDER); e->base[0][WT1].store(20); e->base[0][O2LV].store(0);
+        e->noteOn(0, 69, 1, -1, false); auto c = renderSolo(*e, sr, 0.5);
+        double f = freqAt(c, sr, 0.1, 0.4); std::printf("  wavefinder A4: %.0f Hz\n", f); CHECK(std::fabs(f - 440) < 3, "wavefinder plays the note's pitch (A4 = 440 Hz)");
+        float pk = 0; for (float x : c.L) pk = std::max(pk, std::fabs(x)); std::printf("  wavefinder peak %.3f\n", pk); CHECK(pk > 0.1f && pk < 1.5f, "wavefinder level is sensible");
+        // osc 2 detune +7 semitones on its own
+        e->allOff(); e->base[0][O1LV].store(0); e->base[0][O2LV].store(100); e->base[0][WT2].store(20); e->base[0][O2DT].store(7);
+        e->noteOn(0, 57, 1, -1, false); c = renderSolo(*e, sr, 0.5); f = freqAt(c, sr, 0.1, 0.4); std::printf("  osc 2 A3 +7: %.0f Hz\n", f);
+        CHECK(std::fabs(f - 220 * std::pow(2.0, 7 / 12.0)) < 3, "wavefinder osc 2 detune moves its pitch");
+        // animation: RAMP UP one-shot on POS through the Basic Shapes table brightens the sound over time
+        auto bright = [&](const Cap& cc, double t0, double t1) { const int a = (int)(t0 * sr), b = (int)(t1 * sr); double d = 0, e2 = 1e-12;
+            for (int i = a + 1; i < b; ++i) { const double dx = cc.L[(size_t)i] - cc.L[(size_t)i - 1]; d += dx * dx; e2 += (double)cc.L[(size_t)i] * cc.L[(size_t)i]; } return std::sqrt(d / e2); };
+        freshTrack(*e, 0); e->base[0][MACH].store(M_WAVEFINDER); e->base[0][WT1].store(1); e->base[0][O2LV].store(0);
+        e->base[0][O1AN].store(3); e->base[0][O1SP].store(40); e->base[0][O1AP].store(63);
+        e->noteOn(0, 48, 1, -1, false); c = renderSolo(*e, sr, 2.5);
+        const double b0 = bright(c, 0.02, 0.12), b1 = bright(c, 2.2, 2.4); std::printf("  anim brightness %.3f -> %.3f\n", b0, b1);
+        CHECK(b1 > b0 * 3, "wavefinder animation moves through the table");
+        // unison: 4 voices, detuned, spread
+        freshTrack(*e, 0); e->base[0][MACH].store(M_WAVEFINDER); e->base[0][WT1].store(20); e->base[0][O2LV].store(0); e->base[0][UNI].store(4); e->base[0][UDTN].store(30);
+        e->noteOn(0, 69, 1, -1, false); c = renderSolo(*e, sr, 1.0); f = freqAt(c, sr, 0.1, 0.9); std::printf("  unison centre %.0f Hz\n", f);
+        CHECK(std::fabs(f - 440) < 5, "unison keeps the pitch centred");
+        // Waveswarmer: main + swarm; M.OCT -1 puts strong energy an octave down
+        freshTrack(*e, 0); e->base[0][MACH].store(M_WAVESWARMER); e->base[0][WT1].store(20); e->base[0][WMIX].store(0); e->base[0][MOCT].store(-1);
+        e->noteOn(0, 69, 1, -1, false); c = renderSolo(*e, sr, 0.5); f = freqAt(c, sr, 0.1, 0.4); std::printf("  swarm main M.OCT -1: %.0f Hz\n", f);
+        CHECK(std::fabs(f - 220) < 3, "waveswarmer M.OCT drops the main oscillator an octave");
+        e->allOff(); e->base[0][MOCT].store(0); e->base[0][WMIX].store(127); e->base[0][WDTN].store(90); e->base[0][NLEV].store(60); e->base[0][NMOD].store(80); e->base[0][PHAS].store(127);
+        e->noteOn(0, 69, 1, -1, false); c = renderSolo(*e, sr, 1.0); bool fin = true; pk = 0; for (float x : c.L) { if (!(std::fabs(x) < 8)) fin = false; pk = std::max(pk, std::fabs(x)); }
+        std::printf("  swarm full peak %.3f\n", pk); CHECK(fin && pk > 0.1f && pk < 2.0f, "waveswarmer with swarm, noise and modulation is finite and sensible");
+        // Grainer, OSC mode on a long sine: grains play at the note's pitch
+        freshTrack(*e, 0); e->setTrackSample(0, sineSample(sr, 3.0, {330})); e->base[0][MACH].store(M_GRAINER); e->base[0][GMOD].store(2); e->base[0][GSIZ].store(40); e->base[0][DENS].store(64);
+        e->noteOn(0, 72, 1, -1, false); c = renderSolo(*e, sr, 1.0); f = freqAt(c, sr, 0.2, 0.9); std::printf("  grainer C5 on 330 Hz: %.0f Hz\n", f);
+        CHECK(std::fabs(f - 660) < 6, "grainer transposes grains with the note (+12 = double)");
+        // Grainer SYNC at 1/16 with short grains: one burst per step (8 per second at 120 BPM)
+        freshTrack(*e, 0); e->setTrackSample(0, sineSample(sr, 3.0, {330})); e->base[0][MACH].store(M_GRAINER); e->base[0][GMOD].store(1); e->base[0][GSIZ].store(10);
+        e->base[0][DENS].store(68); e->base[0][GAMT].store(1); e->base[0][GFAD].store(127); e->base[0][GSHP].store(10);
+        e->noteOn(0, 60, 1, -1, false); c = renderSolo(*e, sr, 2.0);
+        { int bursts = 0; bool on = false; for (size_t i = (size_t)(0.25 * sr); i < c.L.size(); i += 48) { double en = 0; for (int k = 0; k < 48 && i + (size_t)k < c.L.size(); ++k) en += std::fabs(c.L[i + (size_t)k]);
+              const bool now = en / 48 > 0.01; if (now && !on) ++bursts; on = now; }
+          std::printf("  grainer SYNC bursts in 1.75 s: %d\n", bursts); CHECK(bursts >= 13 && bursts <= 15, "grainer SYNC 1/16 starts one grain per step"); }
+        // machine filter on the Grainer: LP 4 at a low cutoff darkens it a lot
+        freshTrack(*e, 0); e->setTrackSample(0, makeKitSample(7, sr)); e->base[0][MACH].store(M_GRAINER);
+        e->noteOn(0, 60, 1, -1, false); auto open = renderSolo(*e, sr, 0.6); e->allOff();
+        e->base[0][FREQ].store(30); e->noteOn(0, 60, 1, -1, false); auto shut = renderSolo(*e, sr, 0.6);
+        std::printf("  machine filter brightness %.3f -> %.3f\n", bright(open, 0.1, 0.5), bright(shut, 0.1, 0.5));
+        CHECK(bright(shut, 0.1, 0.5) < bright(open, 0.1, 0.5) * 0.5, "grainer filter page (LP 4) works");
+        // Single Player unison stays finite and ends
+        freshTrack(*e, 0); e->setTrackSample(0, makeKitSample(5, sr)); e->base[0][UNI].store(8); e->base[0][UDTN].store(127);
+        e->noteOn(0, 60, 1, 1000, false); c = renderSolo(*e, sr, 1.5); fin = true; for (float x : c.L) if (!(std::fabs(x) < 8)) fin = false;
+        CHECK(fin && lastAbove(c, sr) < 0.8, "single player unison plays and ends with the sample");
+        // stress: every synth machine at extreme settings
+        bool bad3 = false;
+        for (int mch = M_GRAINER; mch <= M_WAVESWARMER; ++mch) for (int k = 0; k < 3; ++k) {
+            freshTrack(*e, 0); e->setTrackSample(0, k == 1 ? clickLoop(sr, 0.05, 2) : makeKitSample(7, sr)); e->base[0][MACH].store((float)mch);
+            const float ext = k == 0 ? 0.0f : 1.0f;
+            for (int p = DENS; p <= OPHS; ++p) e->base[0][p].store(k == 2 ? kParams[p].def : (ext > 0 ? kParams[p].hi : kParams[p].lo));
+            e->base[0][TUNE].store(k == 1 ? 60.0f : -60.0f); e->base[0][WT1].store(k == 0 ? 0.0f : 1.0f); e->base[0][WT2].store(8);
+            for (int an = 0; an < 12; an += 5) { e->base[0][O1AN].store((float)an); e->base[0][O2AN].store((float)(11 - an));
+                for (int nn = 0; nn < 4; ++nn) e->noteOn(0, 10 + nn * 35, 1, -1, false);
+                auto cc = renderSolo(*e, sr, 0.3); for (float x : cc.L) if (!(std::fabs(x) < 8)) bad3 = true; } }
+        CHECK(!bad3, "synth machines stay finite at extreme settings");
+    }
+    // worst case CPU, stage 3: 8 tracks x 8 voices of Waveswarmer with unison, every FX slot busy
+    {   auto e = std::make_unique<Engine>(); e->prepare(sr, B);
+        for (int k = 0; k < NUM_FACTORY_WT; ++k) e->setWavetable(k + 1, factoryWavetable(k));
+        std::vector<float> o2((size_t)16 * B); float* out2[16]; for (int i = 0; i < 16; ++i) out2[i] = o2.data() + i * B;
+        Engine::HostInfo h2; h2.playing = false; h2.bpm = 120;
+        auto measure = [&](int mach, int uni) {
+            for (int t = 0; t < 8; ++t) { freshTrack(*e, t); e->base[t][MACH].store((float)mach); e->base[t][UNI].store((float)uni); e->base[t][O2LV].store(100); e->base[t][WMIX].store(100);
+                e->base[t][NLEV].store(30); e->base[t][O1AN].store(9); e->base[t][O1AP].store(40); e->base[t][FX1T].store(FX_CHORUS); e->base[t][FX2T].store(FX_COMB); e->base[t][SND3].store(60);
+                e->base[t][OVER].store(40); e->base[t][LEN].store(128); e->setTrackSample(t, makeKitSample(7, sr));
+                for (int k = 0; k < 8; ++k) e->noteOn(t, 48 + k * 3, 1, -1, false); }
+            for (int t = 8; t < 12; ++t) { e->base[t][FX1T].store(FX_REVERB); e->base[t][FX2T].store(FX_DELAY); }
+            e->base[15][FX1T].store(FX_COMP);
+            auto t0 = std::chrono::steady_clock::now();
+            for (int b = 0; b < (int)(sr * 2 / B); ++b) e->process(out2, 8, B, h2, nullptr, 0);
+            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("worst case %s, unison %d, 64 voices + FX: %.1f%% of one core\n", kMachNames[mach], uni, secs / 2.0 * 100.0); return secs / 2.0;
+        };
+        measure(M_GRAINER, 1); measure(M_WAVEFINDER, 1); measure(M_WAVEFINDER, 8); measure(M_WAVESWARMER, 1); measure(M_WAVESWARMER, 4); measure(M_WAVESWARMER, 8);
+    }
     return fails ? 1 : 0;
 }

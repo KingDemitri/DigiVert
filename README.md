@@ -3,7 +3,16 @@
 One plugin that works like a Digitakt II and a Tonverk together (own name and look; no Elektron samples, firmware or artwork).
 Feature map: https://claude.ai/artifact/RaDm9hCppWD5Z9fUdm2e2S
 
-## Stage 2 (this build): sample machines
+## Stage 3 (this build): synth machines
+- Grainer: up to 8 grains per voice; RAND / SYNC / OSC modes; density, size (10 ms-2 s), position, scan, spread, pan, amount, direction, window fade and shape. OSC mode lines grains up so they stay in tune.
+- Wavefinder: two wavetable oscillators (OSC 1 / OSC 2 pages), each with table, position, level, animation shape (12) and speed; osc 2 detune; OSC PH reset or random (SETUP 2).
+- Waveswarmer: main oscillator + 6 detuned copies, M.OCT, RTRG, noise level/colour/modulation, phase movement, animation on position, mix and detune.
+- Grainer and Stretcher have their own FLTR page: low/high shelves, 8 filter types, frequency spread. Sample machines get SPRD on FLTR 2.
+- Unison (SETUP 2: voices, detune, spread) for Single Player, Multi Player, Wavefinder and Waveswarmer.
+- Wavetable pool: slots 1-8 hold 8 built-in tables; LOAD TABLE reads `_wt<size>` files (`r` suffix = raw); MAKE FROM SAMPLE builds a 64-wave table from any recording. Table locks per step.
+- Worst case measured: 64 Waveswarmer voices with 8-voice unison + every FX slot = 20% of one core.
+
+## Stage 2: sample machines
 - Machine per audio track (SRC page > MACHINE): Single Player, Multi Player, Subtracks, Repitch, Werp, Stretch, Stretcher (RPTCH/BEAT/TONAL), Slice, Grid.
 - Project sample pool (127 slots). SAMPLE picks the slot; lock it on a step for sample locks. LOAD SAMPLE with a step selected makes a sample lock.
 - Multi Player: SFZ subset as Tonverk reads it (nearest root zone, velocity layers, round robin FWD/PING-PONG/REV/RANDOM/RANDOM NO REPEAT, lorand/hirand, loops incl. WAV smpl loops), or a folder of note-named files (C4 = MIDI 60). Vibrato depth/speed/fade.
@@ -30,7 +39,6 @@ Feature map: https://claude.ai/artifact/RaDm9hCppWD5Z9fUdm2e2S
 - Separate outputs: in FL's plugin wrapper, enable the extra outputs and pick a mixer insert for each OUT; then set a track's ROUT to that OUT.
 
 ## Next stages
-3 Grainer, Wavefinder, Waveswarmer ·
 4 full FX library + Digitakt send cascade + master section · 5 patterns/song mode, arpeggiator, chord mode, Euclidean, Auto Sampler, presets.
 
 ## Build

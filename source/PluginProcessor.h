@@ -39,6 +39,11 @@ public:
     juce::String sampleName(int t) const;                                 // what the track shows (slot or instrument name)
     juce::String slotName(int slot) const { const juce::ScopedLock l(stateLock); return slot > 0 && slot < dv::POOL ? poolNames[slot] : juce::String(); }
     dv::SamplePtr slotSample(int slot) const { const juce::ScopedLock l(stateLock); return slot > 0 && slot < dv::POOL ? engine.poolOwn[slot] : nullptr; }
+    // ---- wavetable pool (stage 3): slots 1-8 hold the built-in tables; WT1/WT2 pick a slot, steps can lock another
+    // generate = build the table from the sound of a recording instead of reading the file as raw cycles
+    int loadWavetable(int track, const juce::File& f, int osc, int lockStep = -1, bool generate = false);
+    juce::String wtName(int slot) const { const juce::ScopedLock l(stateLock); return slot > 0 && slot < dv::WTPOOL ? wtNames[slot] : juce::String(); }
+    dv::WtPtr wtTable(int slot) const { const juce::ScopedLock l(stateLock); return slot > 0 && slot < dv::WTPOOL ? engine.wtOwn[slot] : nullptr; }
     // ---- instruments (Multi Player / Subtracks)
     struct RegSpec { juce::String path; int root = 60; double st = 0, en = -1, ls = -1, le = -1; bool loop = false; float xf = 0; float lorand = -1, hirand = -1; };
     struct LayerSpec { int lo = 0, hi = 127, rr = 0; std::vector<RegSpec> regs; };
@@ -78,6 +83,9 @@ private:
     juce::SpinLock patLock; bool patDirty = true;
     mutable juce::CriticalSection stateLock;
     juce::String poolNames[dv::POOL], poolPaths[dv::POOL];
+    juce::String wtNames[dv::WTPOOL], wtPaths[dv::WTPOOL];
+    dv::WtPtr readWavetable(const juce::String& key);                       // "fac:<k>", "gen:<path>" or a file path
+    void setWt(int slot, const juce::String& key, dv::WtPtr w, const juce::String& name);
     InstSpec insts[8];
     std::map<juce::String, std::weak_ptr<const dv::Sample>> sampleCache;   // undo / reload without hitting the disk again
     dv::SamplePtr readSample(const juce::String& path, juce::StringPairArray* meta = nullptr);
