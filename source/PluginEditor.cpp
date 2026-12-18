@@ -70,6 +70,11 @@ DigivertEditor::DigivertEditor(DigivertProcessor& p) : AudioProcessorEditor(p), 
     for (auto& k : stepKnobs) content.addChildComponent(k);
     content.addAndMakeVisible(swing);
     for (auto* b : {&machBtn, &cntDown, &cntUp, &transBtn, &gridBtn, &linBtn, &rndBtn, &instBtn, &rrBtn, &wtLoad[0], &wtLoad[1], &wtMake[0], &wtMake[1]}) content.addChildComponent(b);
+    { static const char* nm[8] = {"INIT", "FILL", "CLEAR", "RANDOM", "RAMP UP", "RAMP DOWN", "<", ">"};
+      static const char* tp[8] = {"Reset the gate pattern to every other step at full strength.", "Open every step at full strength.", "Close every step.",
+                                  "Random steps at random strengths.", "Make the open steps get stronger through the pattern.", "Make the open steps get weaker through the pattern.",
+                                  "Rotate the pattern one step left.", "Rotate the pattern one step right."};
+      for (int k = 0; k < 8; ++k) { pgBtn[k].setButtonText(nm[k]); pgBtn[k].setTooltip(tp[k]); pgBtn[k].onClick = [this, k] { pulseOp(k); }; content.addChildComponent(pgBtn[k]); } }
     for (int o = 0; o < 2; ++o) {
         wtLoad[o].onClick = [this, o] { loadWtDialog(o, false); };
         wtMake[o].onClick = [this, o] { loadWtDialog(o, true); };
@@ -248,6 +253,29 @@ void DigivertEditor::setParamValue(int p, float v) {
     proc.noteUserActivity();
     if (p == FX1T || p == FX2T || p == SYNC) refreshKnobs();
     if (p == SLOT || p == GRID || p == STRT || p == ENDP || p == LSTR || p == LEND || p == WT1 || p == WT2 || p == O1PS || p == O2PS || p == GPOS) content.repaint();
+}
+
+int DigivertEditor::pulseSlot() const {
+    if (page != 4 || stepSel >= 0) return -1;
+    const auto kind = kindOf(track); const int sl = std::min(sub, numSub() - 1);
+    if (sl > 1 || ((kind == TK_SEND || kind == TK_MIX) && sl != 0)) return -1;
+    return (int)std::lround(proc.getParam(track, sl ? FX2T : FX1T)) == FX_PULSE ? sl : -1;
+}
+void DigivertEditor::pulseOp(int op) {
+    const int sl = pulseSlot(); if (sl < 0) return;
+    uint8_t* pg = proc.uiPat.t[track].pulse[sl]; const int len = juce::jlimit(1, 16, (int)proc.getParam(track, (sl ? F2A : F1A) + 6));
+    juce::Random r;
+    switch (op) {
+        case 0: for (int i = 0; i < 16; ++i) pg[i] = i % 2 == 0 ? 127 : 0; break;
+        case 1: for (int i = 0; i < 16; ++i) pg[i] = 127; break;
+        case 2: for (int i = 0; i < 16; ++i) pg[i] = 0; break;
+        case 3: for (int i = 0; i < 16; ++i) pg[i] = r.nextFloat() < 0.55f ? (uint8_t)(30 + r.nextInt(98)) : 0; break;
+        case 4: case 5: { int on = 0; for (int i = 0; i < len; ++i) if (pg[i]) ++on; int k = 0;
+            for (int i = 0; i < len; ++i) if (pg[i]) { const float f = on <= 1 ? 1.0f : (float)k / (float)(on - 1); ++k; pg[i] = (uint8_t)juce::jlimit(8, 127, (int)std::lround(127.0f * (op == 4 ? 0.2f + 0.8f * f : 1.0f - 0.8f * f))); } break; }
+        case 6: { const uint8_t f = pg[0]; for (int i = 0; i < len - 1; ++i) pg[i] = pg[i + 1]; pg[len - 1] = f; break; }
+        default: { const uint8_t l = pg[len - 1]; for (int i = len - 1; i > 0; --i) pg[i] = pg[i - 1]; pg[0] = l; break; }
+    }
+    proc.patternChanged(); proc.noteUserActivity(); content.repaint();
 }
 
 void DigivertEditor::pickFx(int p, int type) {
@@ -452,6 +480,7 @@ void DigivertEditor::refreshKnobs() {
         k.repaint();
     }
     for (auto& k : stepKnobs) { k.setVisible(stepSel >= 0 && kindOf(track) == TK_AUDIO); k.repaint(); }
+    { const bool pg = pulseSlot() >= 0; for (auto& b : pgBtn) b.setVisible(pg); }
     const int mach = machine();
     machBtn.setVisible(page == 1 && track < 8); machBtn.setButtonText("MACHINE: " + juce::String(kMachNames[mach]));
     const bool wv = waveVisible(), sliceM = mach == M_SLICE, gridM = mach == M_GRID, instM = mach == M_MULTI || mach == M_SUB;
@@ -504,6 +533,7 @@ void DigivertEditor::layout() {
     lenDown.setBounds(230, 600, 32, 28); lenUp.setBounds(370, 600, 32, 28); spdBtn.setBounds(420, 600, 70, 28);
     machBtn.setBounds(860, 108, 330, 30);
     cntDown.setBounds(230, 352, 36, 36); cntUp.setBounds(356, 352, 36, 36); transBtn.setBounds(400, 352, 130, 36); gridBtn.setBounds(538, 352, 170, 36);
+    for (int k = 0; k < 8; ++k) pgBtn[k].setBounds(230 + k * 118, 546, 110, 28);
     linBtn.setBounds(716, 352, 150, 36); rndBtn.setBounds(874, 352, 150, 36);
     instBtn.setBounds(230, 352, 200, 36); rrBtn.setBounds(438, 352, 200, 36);
     wtLoad[0].setBounds(230, 352, 225, 36); wtMake[0].setBounds(461, 352, 225, 36); wtLoad[1].setBounds(710, 352, 225, 36); wtMake[1].setBounds(941, 352, 249, 36);
@@ -602,7 +632,7 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
     // step editor title
     if (e.stepSel >= 0) { g.setColour(pal::sel); g.setFont(juce::FontOptions(14.0f, juce::Font::bold));
         g.drawText("STEP " + juce::String(e.stepSel + 1) + " selected: the knobs above now set LOCKS for this step", 230, 402, 900, 18, juce::Justification::centredLeft); }
-    else { g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("Right-click a step to select it and lock settings for that step.", 230, 402, 900, 18, juce::Justification::centredLeft); }
+    else if (e.pulseSlot() < 0) { g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("Right-click a step to select it and lock settings for that step.", 230, 402, 900, 18, juce::Justification::centredLeft); }
     // sequencer header
     const auto& ts = pr.uiPat.t[e.track];
     g.setColour(pal::text); g.setFont(juce::FontOptions(15.0f, juce::Font::bold));
@@ -622,6 +652,17 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
         if (inRange && (st.cond || st.rtrg || st.micro)) { g.setColour(pal::bg.withAlpha(0.8f)); g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
             g.drawText(juce::String(st.cond ? "C" : "") + (st.rtrg ? "R" : "") + (st.micro ? "u" : ""), r.reduced(4).toNearestInt(), juce::Justification::bottomLeft); }
         g.setColour(s % 4 == 0 ? pal::text : pal::dim); g.setFont(juce::FontOptions(11.0f)); g.drawText(juce::String(idx + 1), r.translated(0, 66).withHeight(14).toNearestInt(), juce::Justification::centred);
+    }
+    if (const int sl = e.pulseSlot(); sl >= 0) {
+        const uint8_t* pg = e.proc.uiPat.t[e.track].pulse[sl]; const int len = juce::jlimit(1, 16, (int)e.proc.getParam(e.track, (sl ? F2A : F1A) + 6));
+        g.setColour(pal::dim); g.setFont(juce::FontOptions(13.0f));
+        g.drawText("PULSE GATE PATTERN (used when PATT = EDIT): click a step to open or close it, drag up or down to set its strength", 230, 404, 958, 18, juce::Justification::centredLeft);
+        for (int i = 0; i < 16; ++i) {
+            const auto r = e.pulseRect(i).toFloat(); const bool in = i < len;
+            g.setColour(pal::panel2.withAlpha(in ? 1.0f : 0.4f)); g.fillRoundedRectangle(r, 5);
+            if (pg[i] > 0) { const float h = (r.getHeight() - 6) * pg[i] / 127.0f; g.setColour(pal::accent.withAlpha(in ? 1.0f : 0.3f)); g.fillRoundedRectangle(r.getX() + 3, r.getBottom() - 3 - h, r.getWidth() - 6, h, 4); }
+            g.setColour(in ? pal::text : pal::dim); g.setFont(juce::FontOptions(11.0f)); g.drawText(juce::String(i + 1), r.toNearestInt().removeFromTop(16), juce::Justification::centred);
+        }
     }
     g.setColour(pal::dim); g.setFont(juce::FontOptions(12.0f));
     g.drawFittedText(kStepHelp, 230, 724, 958, 32, juce::Justification::centredLeft, 2);
@@ -645,13 +686,17 @@ void DigivertEditor::Content::mouseDown(const juce::MouseEvent& ev) {
         if (ss.n > 0 && std::fabs(ss.en[ss.n - 1] - f) < tol) { e.dragSlice = ss.n - 1; e.dragKind = 1; repaint(); return; }
         e.selSlice = at; repaint(); return;
     }
+    if (const int sl = e.pulseSlot(); sl >= 0) for (int i = 0; i < 16; ++i) if (e.pulseRect(i).contains(p)) {
+        uint8_t& lv = e.proc.uiPat.t[e.track].pulse[sl][i];
+        lv = ev.mods.isPopupMenu() ? 0 : (lv > 0 ? 0 : 127); if (!ev.mods.isPopupMenu() && lv > 0) e.pgDrag = i;
+        e.proc.patternChanged(); repaint(); return; }
     for (int i = 0; i < 7; ++i) if (e.pageTabRect(i).contains(p)) { if (e.page == i) e.sub = (e.sub + 1) % e.numSub(); else { e.page = i; e.sub = 0; } e.refreshKnobs(); repaint(); return; }
     for (int i = 0; i < e.numSub(); ++i) if (e.subTabRect(i).contains(p)) { e.sub = i; e.refreshKnobs(); repaint(); return; }
     const int pages = (e.proc.uiPat.t[e.track].length + 15) / 16;
     for (int i = 0; i < pages; ++i) if (e.seqPageRect(i).contains(p)) { e.seqPage = i; repaint(); return; }
     for (int s = 0; s < 16; ++s) if (e.stepRect(s).contains(p)) { e.stepClicked(e.seqPage * 16 + s, ev); return; }
 }
-void DigivertEditor::Content::mouseUp(const juce::MouseEvent&) { if (ed.dragSlice >= 0) { ed.dragSlice = -1; ed.proc.patternChanged(); } }
+void DigivertEditor::Content::mouseUp(const juce::MouseEvent&) { if (ed.dragSlice >= 0) { ed.dragSlice = -1; ed.proc.patternChanged(); } if (ed.pgDrag >= 0) { ed.pgDrag = -1; ed.proc.patternChanged(); } }
 
 void DigivertEditor::Content::mouseMove(const juce::MouseEvent& ev) {
     auto& e = ed; const bool onWave = e.waveVisible() && e.waveRect().contains(ev.getPosition());
@@ -664,7 +709,11 @@ void DigivertEditor::Content::mouseMove(const juce::MouseEvent& ev) {
 
 
 void DigivertEditor::Content::mouseDrag(const juce::MouseEvent& ev) {
-    auto& e = ed; if (e.dragSlice < 0 || e.track >= 8) return;
+    auto& e = ed;
+    if (e.pgDrag >= 0) { const int sl = e.pulseSlot(); if (sl < 0) return;
+        const auto r = e.pulseRect(e.pgDrag); const float f = juce::jlimit(0.0f, 1.0f, (float)(r.getBottom() - 3 - ev.getPosition().y) / (float)(r.getHeight() - 6));
+        e.proc.uiPat.t[e.track].pulse[sl][e.pgDrag] = (uint8_t)juce::jlimit(1, 127, (int)std::lround(f * 127.0f)); e.proc.patternChanged(); repaint(); return; }
+    if (e.dragSlice < 0 || e.track >= 8) return;
     auto& ss = e.proc.uiPat.slices[e.track]; const auto wr = e.waveRect().reduced(8);
     const float f = juce::jlimit(0.0f, 1.0f, (float)(ev.position.x - wr.getX()) / (float)wr.getWidth()); const float gap = 0.0005f;
     const int i = e.dragSlice; if (i >= ss.n) return;

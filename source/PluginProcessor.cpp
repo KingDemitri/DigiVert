@@ -419,6 +419,7 @@ juce::String DigivertProcessor::stateString() {
       pt->setAttribute("swing", uiPat.swing);
       for (int t = 0; t < NUM_TRACKS; ++t) {
           auto* e = pt->createNewChildElement("T"); e->setAttribute("len", uiPat.t[t].length); e->setAttribute("spd", uiPat.t[t].speed); e->setAttribute("steps", encodeSteps(uiPat.t[t].steps));
+          { juce::String pg; for (int sl = 0; sl < 2; ++sl) for (int i = 0; i < 16; ++i) pg += juce::String::toHexString((int)uiPat.t[t].pulse[sl][i]).paddedLeft('0', 2); e->setAttribute("pg", pg); }
           if (t < 8) { for (int sb = 0; sb < NUM_SUB; ++sb) { const auto enc = encodeSteps(uiPat.sub[t][sb]); if (enc.isNotEmpty()) e->setAttribute("sub" + juce::String(sb), enc); }
                        if (uiPat.slices[t].n > 0) e->setAttribute("slices", encodeSlices(uiPat.slices[t])); }
       } }
@@ -463,6 +464,8 @@ void DigivertProcessor::applyStateString(const juce::String& str, bool includeUi
         for (auto* e : pt->getChildIterator()) { if (t >= NUM_TRACKS) break;
             uiPat.t[t].length = (uint16_t)juce::jlimit(1, MAX_STEPS, e->getIntAttribute("len", 16)); uiPat.t[t].speed = (uint8_t)juce::jlimit(0, 6, e->getIntAttribute("spd", 4));
             decodeSteps(uiPat.t[t].steps, e->getStringAttribute("steps"));
+            { const auto pg = e->getStringAttribute("pg"); for (int sl = 0; sl < 2; ++sl) for (int i = 0; i < 16; ++i)
+                  uiPat.t[t].pulse[sl][i] = pg.length() >= 64 ? (uint8_t)juce::jlimit(0, 127, pg.substring((sl * 16 + i) * 2, (sl * 16 + i) * 2 + 2).getHexValue32()) : (uint8_t)(i % 2 == 0 ? 127 : 0); }
             if (t < 8) { for (int sb = 0; sb < NUM_SUB; ++sb) decodeSteps(uiPat.sub[t][sb], e->getStringAttribute("sub" + juce::String(sb)));
                          decodeSlices(uiPat.slices[t], e->getStringAttribute("slices")); }
             ++t; }

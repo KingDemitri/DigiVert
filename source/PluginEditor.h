@@ -55,6 +55,12 @@ private:
     float paramValue(int p);                    // what a knob shows: the step's lock, the subtrack's value or the track's
     void setParamValue(int p, float v);
     void pickFx(int p, int type);
+    // Pulse Gate pattern editor (FX page, when the slot holds a Pulse Gate)
+    int pulseSlot() const;                           // -1 = editor hidden
+    juce::Rectangle<int> pulseRect(int i) const { return {230 + i * 60, 428, 56, 110}; }
+    void pulseOp(int op);
+    juce::TextButton pgBtn[8];
+    int pgDrag = -1;
     void setMachine(int m);
     void setPage(int pg, int sb) { page = pg; sub = sb; refreshKnobs(); content.repaint(); }
     void setSubSel(int s) { subSel = s; stepSel = -1; refreshKnobs(); content.repaint(); }

@@ -252,6 +252,14 @@ int main(int argc, char** argv) {
         CHECK(ed->knobParam(1) == dv::SND2 && ed->knobParam(2) == dv::SND3, "send A can feed sends B and C");
         ed->selectTrackPublic(14); ed->setPage(4, 2); CHECK(ed->knobParam(1) == -1 && ed->knobParam(2) == -1, "send C feeds no other send");
         ed->selectTrackPublic(15); ed->setPage(4, 2); CHECK(ed->knobParam(0) == dv::MOVD, "mix track has master overdrive");
+        // Pulse Gate pattern editor: shows with the effect, edits survive a save/reload
+        ed->selectTrackPublic(0); ed->setPage(4, 2); ed->pickFx(dv::FX1T, dv::FX_PULSE); ed->setPage(4, 0);
+        CHECK(ed->pulseSlot() == 0 && ed->pgBtn[0].isVisible(), "pulse gate pattern editor shows on its FX page");
+        ed->pulseOp(1); ed->pulseOp(5); p->uiPat.t[0].pulse[0][3] = 0; p->patternChanged(); shot("pulse_gate.png");
+        { MemoryBlock pm; p->getStateInformation(pm); auto q3 = std::make_unique<DigivertProcessor>(); q3->prepareToPlay(48000, 512); q3->setStateInformation(pm.getData(), (int)pm.getSize());
+          bool same = true; for (int i = 0; i < 16; ++i) if (q3->uiPat.t[0].pulse[0][i] != p->uiPat.t[0].pulse[0][i]) same = false;
+          CHECK(same && p->uiPat.t[0].pulse[0][0] == 127 && p->uiPat.t[0].pulse[0][15] < 40 && p->uiPat.t[0].pulse[0][3] == 0, "pulse gate pattern edits (FILL, RAMP DOWN, a closed step) save and reload"); }
+        ed->setPage(4, 2); ed->pickFx(dv::FX1T, dv::FX_BYPASS); ed->setPage(4, 0); CHECK(ed->pulseSlot() < 0 && !ed->pgBtn[0].isVisible(), "pulse editor hides for other effects");
         ed->selectTrackPublic(0);
         p->setParam(2, dv::MACH, dv::M_SINGLE);
         // clicks: page tab, machine menu, subtrack buttons, slice grid button, double-click split
