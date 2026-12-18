@@ -68,6 +68,32 @@ jobs:
             exit 1
           fi
 
+  vst3-validator-linux:
+    # Steinberg's own VST3 validator (extensive mode): checks bus arrangements for the multi-outs, state, parameters and processing
+    needs: test-linux
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev libxrender-dev libxcomposite-dev \
+            libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev xvfb
+      - name: Build the validator
+        run: |
+          git clone -q --depth 1 --recursive --shallow-submodules https://github.com/steinbergmedia/vst3sdk
+          # the GUI host example needs GTK and isn't used here
+          mv vst3sdk/public.sdk/samples/vst-hosting/editorhost/CMakeLists.txt vst3sdk/public.sdk/samples/vst-hosting/editorhost/CMakeLists.txt.off
+          cmake -S vst3sdk -B sdkbuild -DCMAKE_BUILD_TYPE=Release -DSMTG_ENABLE_VST3_PLUGIN_EXAMPLES=OFF -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=ON -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF
+          cmake --build sdkbuild --target validator -j4
+      - uses: actions/download-artifact@v5
+        with:
+          name: linux-vst3
+          path: vst3
+      - name: "VST3 validator (extensive)"
+        run: |
+          xvfb-run -a sdkbuild/bin/Release/validator -e vst3/Digivert.vst3 2>&1 | tee validator.log
+          grep -q " 0 tests failed" validator.log || { echo "=== failed tests:"; grep -n -B3 "Failed" validator.log | head -80; exit 1; }
+
   asan-linux:
     # pluginval against an AddressSanitizer build: catches heap corruption where it happens, not at exit
     runs-on: ubuntu-22.04

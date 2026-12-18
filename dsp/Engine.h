@@ -157,6 +157,7 @@ struct Engine {
     float subOvl[8][NUM_SUB][NUM_P];
     Voice voices[8][MAX_VOICES];
     FxSlot fx[NUM_TRACKS][2];
+    bool liveTrig[NUM_TRACKS] = {};
     Lfo xlfo[NUM_TRACKS][2]; float xmod[NUM_TRACKS][20] = {};   // FX LFOs and their offsets: [0..15] FX knobs, [16..18] sends
     Lfo trackLfo[8][2];
     bool lastCond[NUM_TRACKS] = {}, hadCond[NUM_TRACKS] = {};
@@ -277,6 +278,7 @@ struct Engine {
     }
 
     void noteOn(int t, int note, float vel, int gateSamples, bool fromSeq, int sub = -1) {
+        if (!fromSeq && t >= 0 && t < NUM_TRACKS) liveTrig[t] = true;   // notes you play (FL piano roll, keyboard) restart FX LFOs, Pulse Gate etc. too
         (void)fromSeq;
         const int mach = machineOf(t);
         if (mach == M_SUB && sub < 0) { for (int s = 0; s < NUM_SUB; ++s) if (kSubNotes[s] == note) { sub = s; break; } if (sub < 0) return; }
@@ -881,6 +883,7 @@ struct Engine {
 
         // collect sequencer events (sample-accurate)
         Ev evs[768]; int nev = 0; bool trigged[NUM_TRACKS] = {};
+        for (int t = 0; t < NUM_TRACKS; ++t) { trigged[t] = liveTrig[t]; liveTrig[t] = false; }
         if (hi.playing) {
             const double ppqPerSample = bpm / 60.0 / sr;
             auto scanLane = [&](int t, int sub) {

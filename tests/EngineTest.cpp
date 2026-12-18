@@ -359,6 +359,13 @@ int main() {
         E.base[0][XL1DST].store(17); E.base[0][XL1WAV].store(2); E.base[0][XL1DEP].store(63); E.base[0][XL1MOD].store(0); E.base[0][XL1SPD].store(32); E.base[0][XL1MUL].store(3);
         E.noteOn(0, 57, 1, -1, false); { auto cc = renderSolo(E, sr, 1.0, 128); double mn = 9, mx = 0; for (int w = 0; w < 20; ++w) { double e2 = 0; for (int k = 0; k < 2400; ++k) e2 += cc.L[(size_t)(w * 2400 + k)] * cc.L[(size_t)(w * 2400 + k)]; e2 = std::sqrt(e2 / 2400); mn = std::min(mn, e2); mx = std::max(mx, e2); }
           std::printf("  FX LFO on SEND 1: level %.3f .. %.3f\n", mn, mx); CHECK(mx > 0.05 && mn < mx * 0.2, "FX LFO moves a send level (square wave turns the send on and off)"); }
+        // a note played live (FL piano roll, not the sequencer) restarts the Pulse Gate in NOTE mode
+        for (int t = 0; t < NUM_TRACKS; ++t) freshTrack(E, t); E.setTrackSample(0, sineSample(sr, 3.0, {220}));
+        for (int k = 0; k < 16; ++k) E.pat.t[0].pulse[0][k] = k == 0 ? 127 : 0;
+        E.base[0][FX1T].store(FX_PULSE); { const float kd[8] = {0, 127, 0, 127, 0, 0, 16, 60}; for (int k = 0; k < 8; ++k) E.base[0][F1A + k].store(kd[k]); }
+        E.noteOn(0, 57, 1, -1, false); renderSolo(E, sr, 0.3);
+        E.noteOn(0, 57, 1, -1, false); { auto cc = renderSolo(E, sr, 0.06); double e2 = 0; for (size_t k = 480; k < 2400; ++k) e2 += cc.L[k] * cc.L[k];
+          std::printf("  pulse gate right after a live note: %.3f\n", std::sqrt(e2 / 1920)); CHECK(std::sqrt(e2 / 1920) > 0.05, "a live (piano roll) note restarts the Pulse Gate"); }
         for (int t = 0; t < NUM_TRACKS; ++t) freshTrack(E, t); for (int t = 0; t < 8; ++t) E.setTrackSample(t, makeKitSample(t, sr));
     }
     // ---------------- stage 4: FX library ----------------
@@ -417,6 +424,13 @@ int main() {
           std::vector<float> H((size_t)fsr); for (size_t i = 0; i < H.size(); ++i) H[i] = (float)(0.5 * std::sin(2 * M_PI * 100 * (double)i / fsr) * std::exp(-(double)i / (0.15 * fsr)));
           auto H0 = H, Hr = H, H2 = H, Hr2 = H; float k2[8]; for (int k = 0; k < 8; ++k) k2[k] = kn[k]; k2[0] = 127; runFx(FX_TRANS, k2, H2, Hr2, false, c);
           std::printf("  transient ATK+: first 5 ms %.3f -> %.3f\n", rms(H0, 0, 240), rms(H2, 0, 240)); CHECK(rms(H2, 0, 240) > rms(H0, 0, 240) * 1.3, "transient ctrl ATK boosts the attack"); }
+        // transient ctrl gate, PRE: MIX blends the gated sound with the untouched input (Elektron video); POST: gates everything
+        { std::vector<float> Q((size_t)fsr); for (size_t i = 0; i < Q.size(); ++i) Q[i] = (float)(0.02 * std::sin(2 * M_PI * 300 * (double)i / fsr));   // quiet (-34 dBFS) bed
+          float kp[8]; for (int k = 0; k < 8; ++k) kp[k] = kFx[FX_TRANS].def[k]; kp[3] = 100; kp[7] = 64;     // gate threshold well above the bed, 50% mix
+          auto a1 = Q, b1 = Q; runFx(FX_TRANS, kp, a1, b1, false, c); float kq[8]; for (int k = 0; k < 8; ++k) kq[k] = kp[k]; kq[2] = 127; auto a2 = Q, b2 = Q; runFx(FX_TRANS, kq, a2, b2, false, c);
+          const double in = rms(Q, 24000, 48000), pre = rms(a1, 24000, 48000), pst = rms(a2, 24000, 48000);
+          std::printf("  transient gate on a quiet bed: PRE %.3f of input, POST %.3f\n", pre / in, pst / in);
+          CHECK(std::fabs(pre / in - 0.5) < 0.08 && pst / in < 0.02, "transient ctrl gate: PRE keeps the dry half, POST gates the whole output"); }
         // reverbs and delays ring out, then decay to silence
         for (int type : {FX_RUMSK, FX_STEEL, FX_DAISY}) { float kn[8]; for (int k = 0; k < 8; ++k) kn[k] = kFx[type].def[k];
             std::vector<float> L((size_t)(12 * fsr)), R(L.size()); for (size_t i = 0; i < 2400; ++i) L[i] = R[i] = rr.bi() * 0.8f;

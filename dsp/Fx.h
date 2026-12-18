@@ -469,26 +469,36 @@ struct FxSlot {
                 return;
             }
             case FX_TRANS: {
+                // Signal flow (Elektron OS 1.5 video + manual): PRE = gate > transient shaping > GAIN, then MIX blends with the untouched input.
+                // POST = transient shaping > GAIN > MIX > gate, so the gate acts on the whole output and hears the shaped sound.
+                // BAND and SENS steer both the transient detector and the gate.
                 const float atkG = (p[0] - 64) / 64.0f, susG = (p[1] - 64) / 64.0f, sens = 0.25f + 1.5f * p[5] / 127.0f;
                 const bool post = p[2] >= 64; const float gateDb = p[3] <= 0 ? -200.0f : -80.0f + p[3] / 127.0f * 70.0f;
                 const float band = (p[4] - 64) / 64.0f, gain = dbToGain((p[6] - 64) / 64.0f * 12.0f);
-                op[0].setHz(band < 0 ? 18000.0f * std::pow(0.01f, -band) : 20.0f * std::pow(100.0f, band), sr);
+                const float bandHz = band < 0 ? 18000.0f * std::pow(0.01f, -band) : 20.0f * std::pow(100.0f, band);
+                op[0].setHz(bandHz, sr); op[1].a = op[0].a;
                 const float fa = std::exp(-1.0f / (0.001f * sr)), fr = std::exp(-1.0f / (0.030f * sr)), sa = std::exp(-1.0f / (0.030f * sr)), srl = std::exp(-1.0f / (0.200f * sr));
                 const float gtA = std::exp(-1.0f / (0.0005f * sr)), gtR = std::exp(-1.0f / (0.05f * sr));
+                const float gdFall = std::exp(-1.0f / (0.010f * sr));
+                auto bandOf = [&](OnePole& flt, float x) { return band < -0.02f ? flt.lp(x) : band > 0.02f ? flt.hp(x) : x; };
+                auto gateStep = [&](float l, float r) {   // returns the gate gain for this sample, from the band-filtered level of (l, r)
+                    const float lv = std::fabs(bandOf(op[1], (l + r) * 0.5f)) * sens;
+                    gateLvl = lv > gateLvl ? lv : lv + (gateLvl - lv) * gdFall;     // fast peak detector
+                    const float open = 20.0f * std::log10(gateLvl + 1e-9f) > gateDb ? 1.0f : 0.0f;
+                    envG = open > envG ? open + (envG - open) * gtA : open + (envG - open) * gtR;
+                    return envG;
+                };
                 for (int i = 0; i < n; ++i) {
-                    float sc = (L[i] + R[i]) * 0.5f; sc = band < -0.02f ? op[0].lp(sc) : band > 0.02f ? op[0].hp(sc) : sc; const float lv = std::fabs(sc);
+                    const float dryL = L[i], dryR = R[i];
+                    float l = dryL, r = dryR;
+                    if (!post && p[3] > 0) { const float g = gateStep(l, r); l *= g; r *= g; }
+                    const float lv = std::fabs(bandOf(op[0], (l + r) * 0.5f));
                     envA = lv > envA ? lv + (envA - lv) * fa : lv + (envA - lv) * fr;
                     envS = lv > envS ? lv + (envS - lv) * sa : lv + (envS - lv) * srl;
-                    const float diffDb = 20.0f * std::log10((envA + 1e-6f) / (envS + 1e-6f)) * sens;     // > 0 during attacks
-                    const float tAmt = clampf(diffDb / 12.0f, 0, 1);
-                    const float gDb = atkG * 15.0f * tAmt + susG * 15.0f * (1 - tAmt);
-                    const float g = dbToGain(gDb) * gain;
-                    // gate on the full-band level
-                    const float lvl = std::fabs(L[i]) + std::fabs(R[i]); const float open = 20.0f * std::log10(lvl + 1e-9f) > gateDb ? 1.0f : 0.0f;
-                    envG = open > envG ? open + (envG - open) * gtA : open + (envG - open) * gtR;
-                    float l = L[i], r = R[i]; if (!post) { l *= envG; r *= envG; }
-                    l = l * (1 - mix) + l * g * mix; r = r * (1 - mix) + r * g * mix;
-                    if (post) { l *= envG; r *= envG; }
+                    const float tAmt = clampf(20.0f * std::log10((envA + 1e-6f) / (envS + 1e-6f)) * sens / 12.0f, 0, 1);   // 1 during attacks
+                    const float g = dbToGain(atkG * 15.0f * tAmt + susG * 15.0f * (1 - tAmt)) * gain;
+                    l = dryL * (1 - mix) + l * g * mix; r = dryR * (1 - mix) + r * g * mix;
+                    if (post && p[3] > 0) { const float gg = gateStep(l, r); l *= gg; r *= gg; }
                     L[i] = l; R[i] = r;
                 }
                 return;
