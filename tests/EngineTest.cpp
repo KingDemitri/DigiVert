@@ -266,12 +266,20 @@ int main() {
         e->noteOn(0, 72, 1, -1, false); c = renderSolo(*e, sr, 1.0); f = freqAt(c, sr, 0.2, 0.9); std::printf("  grainer C5 on 330 Hz: %.0f Hz\n", f);
         CHECK(std::fabs(f - 660) < 6, "grainer transposes grains with the note (+12 = double)");
         // Grainer SYNC at 1/16 with short grains: one burst per step (8 per second at 120 BPM)
-        freshTrack(*e, 0); e->setTrackSample(0, sineSample(sr, 3.0, {330})); e->base[0][MACH].store(M_GRAINER); e->base[0][GMOD].store(1); e->base[0][GSIZ].store(10);
-        e->base[0][DENS].store(68); e->base[0][GAMT].store(1); e->base[0][GFAD].store(127); e->base[0][GSHP].store(10);
+        freshTrack(*e, 0); e->setTrackSample(0, sineSample(sr, 3.0, {330})); e->base[0][MACH].store(M_GRAINER); e->base[0][GMOD].store(1); e->base[0][GSIZ].store(16);
+        e->base[0][DENS].store(16); e->base[0][GAMT].store(1); e->base[0][GFAD].store(127); e->base[0][GSHP].store(10);
         e->noteOn(0, 60, 1, -1, false); c = renderSolo(*e, sr, 2.0);
         { int bursts = 0; bool on = false; for (size_t i = (size_t)(0.25 * sr); i < c.L.size(); i += 48) { double en = 0; for (int k = 0; k < 48 && i + (size_t)k < c.L.size(); ++k) en += std::fabs(c.L[i + (size_t)k]);
               const bool now = en / 48 > 0.01; if (now && !on) ++bursts; on = now; }
           std::printf("  grainer SYNC bursts in 1.75 s: %d\n", bursts); CHECK(bursts >= 13 && bursts <= 15, "grainer SYNC 1/16 starts one grain per step"); }
+        // SYNC: a bigger size halves the rate (DENS 16 / SIZE 32 = 1/8, as on Elektron's video: size and density set the division together)
+        freshTrack(*e, 0); e->setTrackSample(0, sineSample(sr, 3.0, {330})); e->base[0][MACH].store(M_GRAINER); e->base[0][GMOD].store(1); e->base[0][GSIZ].store(32);
+        e->base[0][DENS].store(16); e->base[0][GAMT].store(1); e->base[0][GFAD].store(127); e->base[0][GSHP].store(10);
+        e->noteOn(0, 60, 1, -1, false); c = renderSolo(*e, sr, 2.0);
+        { int bursts = 0; bool on = false; for (size_t i = (size_t)(0.25 * sr); i < c.L.size(); i += 48) { double en = 0; for (int k = 0; k < 48 && i + (size_t)k < c.L.size(); ++k) en += std::fabs(c.L[i + (size_t)k]);
+              const bool now = en / 48 > 0.01; if (now && !on) ++bursts; on = now; }
+          std::printf("  grainer SYNC 1/8 bursts in 1.75 s: %d\n", bursts); CHECK(bursts >= 6 && bursts <= 8, "grainer SYNC: bigger size = slower division (1/8)"); }
+        CHECK(grainSyncIdx(16, 16) == 8 && grainSyncIdx(64, 16) == 14 && grainSyncIdx(0, 127) == 0 && grainSyncIdx(127, 0) == 15, "grainer SYNC division table from density and size");
         // machine filter on the Grainer: LP 4 at a low cutoff darkens it a lot
         freshTrack(*e, 0); e->setTrackSample(0, makeKitSample(7, sr)); e->base[0][MACH].store(M_GRAINER);
         e->noteOn(0, 60, 1, -1, false); auto open = renderSolo(*e, sr, 0.6); e->allOff();

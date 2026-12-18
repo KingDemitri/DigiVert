@@ -10,7 +10,7 @@ const juce::Colour bg{0xff16171b}, panel{0xff22242a}, panel2{0xff2c2f36}, text{0
 struct Knob : juce::Component, juce::SettableTooltipClient {
     std::function<float()> get; std::function<void(float)> set; std::function<juce::String(float)> fmt;
     std::function<void()> onClear; std::function<bool()> isLocked;
-    juce::String name; float lo = 0, hi = 127, def = 0; bool discrete = false; float dragStart = 0, startVal = 0;
+    juce::String name; float lo = 0, hi = 127, def = 0; bool discrete = false; float snap = 0; float dragStart = 0, startVal = 0;
     void paint(juce::Graphics&) override;
     void mouseDown(const juce::MouseEvent&) override;
     void mouseDrag(const juce::MouseEvent&) override;

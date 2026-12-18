@@ -554,7 +554,7 @@ struct Engine {
             double gHop = 1;
             if (gmode == 3) {
                 if (gMod == 2) gHop = gSize * gDens / 127.0;
-                else if (gMod == 1) gHop = kGrainDiv[std::max(0, std::min(15, (int)std::lround(gDens / 127.0f * 15.0f)))] * sr / std::max(0.01f, stepsPerSec);
+                else if (gMod == 1) gHop = kGrainDiv[grainSyncIdx(gDens, mp(v, t, GSIZ, md))] * sr / std::max(0.01f, stepsPerSec);
                 else gHop = gSize / gAmt;
             }
             const double gOv = gmode != 3 ? 1.0 : gMod == 0 ? std::max(1.0, gAmt * gDens / 127.0) : std::max(1.0, std::min((double)gAmt, gHop > 0.5 ? gSize / gHop : (double)gAmt));
@@ -591,13 +591,14 @@ struct Engine {
                         v.phLfo[k] += (0.11f + 0.17f * (float)k) * (float)m / sr; v.phLfo[k] -= std::floor(v.phLfo[k]);
                         swPm[k] = ph * 0.35f * std::sin(2 * kPi * v.phLfo[k]);
                         swL[k] = std::cos((kSwPan[k] + 1) * kPi * 0.25f) * 1.414f; swR[k] = std::sin((kSwPan[k] + 1) * kPi * 0.25f) * 1.414f; }
-                    nzLvl = mp(v, t, NLEV, md) / 127.0f * 0.6f; nzCol = mp(v, t, NCOL, md) / 64.0f; nmAmt = mp(v, t, NMOD, md) / 127.0f * 0.12f;
+                    nzLvl = mp(v, t, NLEV, md) / 127.0f * 0.6f; nzCol = mp(v, t, NCOL, md) / 64.0f; nmAmt = mp(v, t, NMOD, md) / 127.0f;
                 }
                 if (v.prevPos[0] < 0) { v.prevMix = wMix; v.prevDt = wDt; }       // first chunk of the note: no glide from the last note's values
                 for (int o = 0; o < 2; ++o) if (v.prevPos[o] < 0) { v.prevPos[o] = tPos[o]; v.prevLev[o] = tLev[o]; }
             }
             const float pp0[2] = {v.prevPos[0], v.prevPos[1]}, pl0[2] = {v.prevLev[0], v.prevLev[1]}, pm0 = v.prevMix;
             const float swG0 = 1.0f / std::sqrt(1.0f + pm0 * pm0), swG1 = 1.0f / std::sqrt(1.0f + wMix * wMix);
+            const float nmCoef = 1.0f - std::exp(-2 * kPi * 30.0f / sr);   // noise mod = slow drift (Elektron video: 'adding a bit of drift')
             const float nzA = nzCol < 0 ? std::exp(-2 * kPi * (200.0f * std::pow(100.0f, 1.0f + nzCol)) / sr) : 0.0f;
             const float nzB = nzCol > 0 ? std::exp(-2 * kPi * (20.0f * std::pow(400.0f, nzCol)) / sr) : 0.0f;
             // plain playback step for one read position (used once, or once per unison voice)
@@ -679,7 +680,7 @@ struct Engine {
                     if (T) {
                         const float fr = (pp0[0] + (tPos[0] - pp0[0]) * wI) * (float)(T->frames - 1);
                         const float mx = pm0 + (wMix - pm0) * wI, gm = swG0 + (swG1 - swG0) * wI, gS = mx * gm * 0.408f;
-                        v.nmz += 0.04f * (nz - v.nmz); const double fm = 1.0 + nmAmt * v.nmz * 3.0;
+                        v.nmz += nmCoef * (nz - v.nmz); const double fm = 1.0 + nmAmt * v.nmz * 0.8;
                         for (int u = 0; u < U; ++u) {
                             double& ph = v.oph[0][u]; const float y = T->read(tLvl[0], fr, (float)ph) * gm * 0.5f;
                             ph += tInc[0] * uRat[u]; ph -= std::floor(ph); x[0] += y * uL[u]; x[1] += y * uR[u];

@@ -1,6 +1,8 @@
 // Digivert — per-track parameter table (one place: ranges, defaults, pages, help).
 // Values are kept in "Elektron units" (mostly 0..127, bipolar -64..63) so the UI reads like the hardware.
 #pragma once
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace dv {
@@ -145,8 +147,8 @@ inline const ParamDef kParams[NUM_P] = {
     {"srout","S.ROUT",0,3,0,PG_FX,true,"Subtrack routing into the track's insert effects: FX 1+2, FX 2 only, NO FX, or OFF (only what goes to the sends is heard)."},
     {"choke","CHOKE",0,2,0,PG_SETUP,true,"Subtrack choke group A or B: playing one subtrack in a group cuts off the others in that group (like an open and closed hi-hat)."},
 
-    {"dens","DENS",0,127,64,PG_SRC,false,"Grain density. RAND mode: the chance that each grain plays. SYNC mode: how often grains start, as a note value at the project tempo. OSC mode: how much grains overlap (0 = all together, 64 = about half, 127 = one after another)."},
-    {"gsiz","SIZE",0,127,80,PG_SRC,false,"Grain size: how much of the sample each grain plays, from 10 ms (buzzy, tonal) to 2 seconds (whole phrases)."},
+    {"dens","DENS",0,127,64,PG_SRC,false,"Grain density. RAND mode: the chance that each grain plays. SYNC mode: works with SIZE to set how often grains start, as a note value at the project tempo (more density = faster; hold Ctrl or Alt while dragging to snap to steps of 16). OSC mode: how much grains overlap (0 = all together, 64 = about half, 127 = one after another)."},
+    {"gsiz","SIZE",0,127,80,PG_SRC,false,"Grain size: how much of the sample each grain plays, from 10 ms (buzzy, tonal) to 2 seconds (whole phrases). In SYNC mode it also sets the rhythm with DENS: a bigger size makes the grains repeat more slowly."},
     {"gpos","POS",0,127,0,PG_SRC,false,"Where in the sample the grains start (0 = the beginning, 127 = the end)."},
     {"scan","SCAN",-64,63,32,PG_SRC,false,"How fast the grain start point moves through the sample, and which way. 32 = normal speed, 8 = a quarter (stretches the sound out), 0 = frozen, negative = backwards. It wraps around at the ends."},
     {"gspr","SPRD",0,127,0,PG_SRC,false,"Position spread: each grain starts somewhere random around POS. 0 = all at POS, 127 = anywhere in the sample."},
@@ -186,7 +188,7 @@ inline const ParamDef kParams[NUM_P] = {
     {"nlev","NLEV",0,127,0,PG_SRC,false,"Noise level: white noise added to the sound."},
     {"ncol","NCOL",-64,63,0,PG_SRC,false,"Noise colour: left darkens the noise with a low-pass, right thins it with a high-pass."},
     {"phas","PHAS",0,127,0,PG_SRC,false,"Slow, smooth phase movement of each swarm copy, so the swarm keeps shifting even with little detune."},
-    {"nmod","NMOD",0,127,0,PG_SRC,false,"Noise modulation: noise wobbles the pitch of the swarm copies, from a light shimmer to a rough, breathy buzz."},
+    {"nmod","NMOD",0,127,0,PG_SRC,false,"Noise modulation: noise makes the swarm copies drift slightly in pitch, for a looser, more unsteady swarm."},
     {"uni","UNISON",1,8,1,PG_SETUP,true,"Unison: how many voices play each note (1 = off). Works on Single Player, Multi Player, Wavefinder and Waveswarmer. Uses more CPU."},
     {"udtn","U.DTUN",0,127,20,PG_SETUP,false,"How much the unison voices are detuned from each other (up to half a semitone either way)."},
     {"uspr","U.SPRD",0,127,64,PG_SETUP,false,"How far the unison voices are spread across the stereo field."},
@@ -256,6 +258,10 @@ inline const char* kAnimNames[12] = {"EXP DN 1","RAMP DN 1","TRI 1","RAMP UP 1",
 inline const char* kRtrgNames[4] = {"OFF","MAIN","SWARM","ON"};
 // Grainer SYNC divisions, in sequencer steps (16ths) between grains: slow to fast
 inline const float kGrainDiv[16] = {16, 12, 8, 6, 4, 3, 2, 1.5f, 1, 0.75f, 0.5f, 1.0f / 3, 0.25f, 1.0f / 6, 0.125f, 1.0f / 16};
+// Grainer SYNC: density and size set the division together (Elektron OS 1.1 video): more density = faster,
+// bigger size = slower. Each 16 of difference doubles or halves it; FUNC (Ctrl/Alt here) snaps both knobs to steps of 16,
+// which lands on straight note values. DENS 16 / SIZE 16 (the manual's "clocked stutters") = 1/16.
+inline int grainSyncIdx(float dens, float size) { return std::max(0, std::min(15, 8 + (int)std::lround((dens - size) / 8.0f))); }
 inline const char* kGrainDivNames[16] = {"1/1","3/4","1/2","3/8","1/4","3/16","1/8","3/32","1/16","3/64","1/32","1/48","1/64","1/96","1/128","1/256"};
 // animation loop lengths, in beats per cycle: slow to fast
 inline const float kAnimBeats[18] = {16, 12, 8, 6, 4, 3, 2, 1.5f, 1, 0.75f, 2.0f / 3, 0.5f, 0.375f, 1.0f / 3, 0.25f, 1.0f / 6, 0.125f, 1.0f / 16};

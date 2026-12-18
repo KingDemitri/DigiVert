@@ -37,6 +37,7 @@ void Knob::mouseDrag(const juce::MouseEvent& e) {
     const float range = hi - lo, per = e.mods.isShiftDown() ? 800.0f : 200.0f;
     float v = startVal + (dragStart - (float)e.position.y) / per * range;
     if (discrete) v = std::round(v);
+    if (snap > 0 && (e.mods.isCtrlDown() || e.mods.isAltDown() || e.mods.isCommandDown())) v = std::min(hi, std::round(v / snap) * snap);
     set(juce::jlimit(lo, hi, v)); repaint();
 }
 void Knob::mouseDoubleClick(const juce::MouseEvent&) { if (set) { set(def); repaint(); } }
@@ -362,7 +363,7 @@ juce::String DigivertEditor::fmtParam(int p, float v) const {
         case SLEN: case GRID: case GAMT: return juce::String(iv);
         case GDIR: return juce::String(iv) + "% FWD";
         case GMOD: return kGmodNames[juce::jlimit(0, 2, iv)];
-        case DENS: { if ((int)std::round(const_cast<DigivertEditor*>(this)->paramValue(GMOD)) == 1) return kGrainDivNames[juce::jlimit(0, 15, (int)std::lround(v / 127.0f * 15.0f))]; return juce::String(iv); }
+        case DENS: { if ((int)std::round(const_cast<DigivertEditor*>(this)->paramValue(GMOD)) == 1) return kGrainDivNames[grainSyncIdx(v, const_cast<DigivertEditor*>(this)->paramValue(GSIZ))]; return juce::String(iv); }
         case GSIZ: { const double ms = 10.0 * std::pow(200.0, v / 127.0); return ms >= 1000 ? juce::String(ms / 1000.0, 2) + " s" : juce::String((int)ms) + " ms"; }
         case SCAN: return juce::String(v / 32.0f, 2) + "x";
         case MTYP: return kMtypNames[juce::jlimit(0, 7, iv)];
@@ -392,7 +393,7 @@ void DigivertEditor::refreshKnobs() {
     for (int i = 0; i < 8; ++i) {
         auto& k = knobs[i]; const int p = knobParam(i);
         if (p < 0) { k.name = {}; k.set = nullptr; k.setTooltip({}); k.repaint(); continue; }
-        k.lo = kParams[p].lo; k.hi = kParams[p].hi; k.def = Engine::defVal(track, p); k.discrete = kParams[p].discrete; k.name = kParams[p].name;
+        k.lo = kParams[p].lo; k.hi = kParams[p].hi; k.def = Engine::defVal(track, p); k.discrete = kParams[p].discrete; k.name = kParams[p].name; k.snap = (p == DENS || p == GSIZ) ? 16.0f : 0.0f;
         juce::String tip = kParams[p].help;
         if (p >= F1A && p <= F2H) {
             const int slot = p >= F2A ? 1 : 0, type = (int)proc.getParam(track, slot ? FX2T : FX1T), idx = p - (slot ? F2A : F1A);
