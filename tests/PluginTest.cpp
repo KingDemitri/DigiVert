@@ -242,6 +242,17 @@ int main(int argc, char** argv) {
         ed->setPage(1, 2); shot("grainer_wave.png"); ed->setPage(2, 0); shot("grainer_filter.png");
         CHECK(ed->numSub() == 1, "grainer has a single FLTR page (its own filter)");
         ed->setPage(6, 1); shot("setup2.png");
+        // stage 4 pages: FX LFOs (5 MOD tabs on audio tracks), FX picker loads defaults, send chain, master overdrive
+        ed->selectTrackPublic(0); ed->setPage(5, 3); shot("fx_lfo1.png");
+        CHECK(ed->numSub() == 5 && String(ed->subTitle(3)) == "FX LFO 1" && ed->knobParam(3) == dv::XL1DST, "audio MOD page has FX LFO 1 and 2");
+        ed->selectTrackPublic(8); ed->setPage(5, 1); CHECK(ed->numSub() == 2 && ed->knobParam(0) == dv::XL2SPD, "bus MOD page has LFO 1 and 2 (they move the FX)");
+        ed->setPage(4, 2); ed->pickFx(dv::FX1T, dv::FX_STEEL); ed->setPage(4, 0); shot("bus_steelbox.png");
+        CHECK((int)p->getParam(8, dv::FX1T) == dv::FX_STEEL && p->getParam(8, dv::F1B) == dv::kFx[dv::FX_STEEL].def[1], "picking an FX loads its starting settings");
+        ed->selectTrackPublic(12); ed->setPage(4, 2); shot("send_routing.png");
+        CHECK(ed->knobParam(1) == dv::SND2 && ed->knobParam(2) == dv::SND3, "send A can feed sends B and C");
+        ed->selectTrackPublic(14); ed->setPage(4, 2); CHECK(ed->knobParam(1) == -1 && ed->knobParam(2) == -1, "send C feeds no other send");
+        ed->selectTrackPublic(15); ed->setPage(4, 2); CHECK(ed->knobParam(0) == dv::MOVD, "mix track has master overdrive");
+        ed->selectTrackPublic(0);
         p->setParam(2, dv::MACH, dv::M_SINGLE);
         // clicks: page tab, machine menu, subtrack buttons, slice grid button, double-click split
         auto toEd = [&](Point<int> c) { return edp->getLocalPoint(nullptr, edp->localPointToGlobal(c.toFloat())); };

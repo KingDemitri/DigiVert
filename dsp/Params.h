@@ -37,6 +37,8 @@ enum P : int {
     UNI, UDTN, USPR, OPHS,                                                   // unison + osc phase (TRACK SETUP)
     // stage 4 (appended)
     MOVD,                                                                    // master overdrive (mix track, Digitakt II)
+    XL1SPD, XL1MUL, XL1FAD, XL1DST, XL1WAV, XL1SPH, XL1MOD, XL1DEP,          // FX LFO 1 (audio: MOD > FX LFO 1; bus/send/mix: MOD > LFO 1)
+    XL2SPD, XL2MUL, XL2FAD, XL2DST, XL2WAV, XL2SPH, XL2MOD, XL2DEP,          // FX LFO 2
     NUM_P
 };
 
@@ -196,11 +198,27 @@ inline const ParamDef kParams[NUM_P] = {
     {"uspr","U.SPRD",0,127,64,PG_SETUP,false,"How far the unison voices are spread across the stereo field."},
     {"ophs","OSC PH",0,1,0,PG_SETUP,true,"Wavefinder oscillator phase. RESET: the waveform starts from the same point on every note (consistent attack). RAND: it starts at a random point, so repeated notes vary slightly."},
     {"movd","MOVD",0,127,0,PG_FX,false,"Master overdrive (Digitakt II): drives the whole mix after the mix track's effect. 0 = off. Low values add warmth, high values crunch."},
+    {"xl1spd","SPD",-64,63,16,PG_MOD,false,"FX LFO speed. 16 x MULT 8 = one bar. Negative runs backwards."},
+    {"xl1mul","MULT",0,11,3,PG_MOD,true,"FX LFO speed multiplier (1 to 2K), synced to tempo."},
+    {"xl1fad","FADE",-64,63,0,PG_MOD,false,"Negative fades the FX LFO in, positive fades it out (from each note)."},
+    {"xl1dst","DEST",0,19,0,PG_MOD,true,"What this FX LFO moves: a knob of FX 1 or FX 2, or a send level."},
+    {"xl1wav","WAVE",0,6,0,PG_MOD,true,"Waveform: triangle, sine, square, saw, exponential, ramp, random."},
+    {"xl1sph","SPH",0,127,0,PG_MOD,false,"Start phase (or slew for the random wave)."},
+    {"xl1mod","MODE",0,4,1,PG_MOD,true,"FREE runs on, TRIG restarts per note, HOLD freezes on each note, ONE plays one cycle, HALF plays half."},
+    {"xl1dep","DEP",-64,63,0,PG_MOD,false,"FX LFO depth and direction (63 sweeps the whole knob range)."},
+    {"xl2spd","SPD",-64,63,16,PG_MOD,false,"FX LFO 2 speed."},
+    {"xl2mul","MULT",0,11,3,PG_MOD,true,"FX LFO 2 multiplier."},
+    {"xl2fad","FADE",-64,63,0,PG_MOD,false,"FX LFO 2 fade."},
+    {"xl2dst","DEST",0,21,0,PG_MOD,true,"What FX LFO 2 moves: an FX knob, a send level, or FX LFO 1's speed or depth."},
+    {"xl2wav","WAVE",0,6,0,PG_MOD,true,"FX LFO 2 waveform."},
+    {"xl2sph","SPH",0,127,0,PG_MOD,false,"FX LFO 2 start phase."},
+    {"xl2mod","MODE",0,4,1,PG_MOD,true,"FX LFO 2 trig mode."},
+    {"xl2dep","DEP",-64,63,0,PG_MOD,false,"FX LFO 2 depth."},
 };
 
 // UI pages: each subpage = 8 knobs A..H (-1 = empty)
 struct SubPage { const char* title; int knob[8]; };
-inline const SubPage kPages[][3] = {
+inline const SubPage kPages[][5] = {
     /*TRIG*/ {{"TRIG", {NOTE, VEL, LEN, PROB, PORT, PTIM, -1, -1}}, {nullptr,{}}, {nullptr,{}}},
     /*SRC*/  {{"SRC", {TUNE, PLAY, XFAD, SLOT, STRT, LSTR, LEND, ENDP}}, {"WAVE", {-1, -1, -1, -1, -1, -1, -1, -1}}, {nullptr,{}}},
     /*FLTR*/ {{"FLTR 1", {FATK, FDEC, FSUS, FREL, FREQ, RESO, FTYP, FENV}}, {"FLTR 2", {FDEL, FSPR, KEYT, BASE, WDTH, -1, -1, -1}}, {nullptr,{}}},
@@ -208,7 +226,8 @@ inline const SubPage kPages[][3] = {
     /*FX*/   {{"FX 1", {F1A, F1B, F1C, F1D, F1E, F1F, F1G, F1H}}, {"FX 2", {F2A, F2B, F2C, F2D, F2E, F2F, F2G, F2H}},
               {"ROUTING", {SND1, SND2, SND3, ROUT, BR, SRR, FX1T, FX2T}}},
     /*MOD*/  {{"LFO 1", {L1SPD, L1MUL, L1FAD, L1DST, L1WAV, L1SPH, L1MOD, L1DEP}}, {"LFO 2", {L2SPD, L2MUL, L2FAD, L2DST, L2WAV, L2SPH, L2MOD, L2DEP}},
-              {"MOD ENV", {MATK, MDEC, MSUS, MREL, MRST, MDST, MDEP, -1}}},
+              {"MOD ENV", {MATK, MDEC, MSUS, MREL, MRST, MDST, MDEP, -1}},
+              {"FX LFO 1", {XL1SPD, XL1MUL, XL1FAD, XL1DST, XL1WAV, XL1SPH, XL1MOD, XL1DEP}}, {"FX LFO 2", {XL2SPD, XL2MUL, XL2FAD, XL2DST, XL2WAV, XL2SPH, XL2MOD, XL2DEP}}},
     /*SETUP*/{{"SETUP", {POLY, PMODE, REUSE, OCT, CHAIN, EMODE, LEVEL, VCURV}}, {"SETUP 2", {UNI, UDTN, USPR, OPHS, -1, -1, -1, -1}}, {nullptr,{}}},
 };
 
@@ -227,6 +246,8 @@ inline const int kFxWhere[FX_COUNT] = {
 // Menu order (alphabetical, as on the hardware); the stored value stays the enum index.
 inline const int kFxMenu[FX_COUNT] = { FX_BYPASS, FX_CHEQ, FX_CHRONO, FX_COMB, FX_COMP, FX_DAISY, FX_DEGRADE, FX_DIRT, FX_FOLDER, FX_FBANK,
     FX_WARPER, FX_FLANGER, FX_LPF, FX_MMF, FX_CHORUS, FX_PEQ, FX_PHASE98, FX_PULSE, FX_RUMSK, FX_DELAY, FX_STEEL, FX_REVERB, FX_TRANS, FX_WARBLE };
+inline const char* kXlDestNames[22] = {"NONE","FX1:A","FX1:B","FX1:C","FX1:D","FX1:E","FX1:F","FX1:G","FX1:H","FX2:A","FX2:B","FX2:C","FX2:D","FX2:E","FX2:F","FX2:G","FX2:H","SEND 1","SEND 2","SEND 3","FXLFO1:SPD","FXLFO1:DEP"};
+inline const char* kScsNames[13] = {"SELF","TRK1","TRK2","TRK3","TRK4","TRK5","TRK6","TRK7","TRK8","BUS1","BUS2","BUS3","BUS4"};
 inline const char* kPulsePatNames[12] = {"1/4","1/8","OFFBEAT","3-3-2","GALLOP","SYNCO","DOTTED","2+1","TRANCE 1","TRANCE 2","BROKEN","RANDOM"};
 inline const uint16_t kPulsePats[11] = {0x1111, 0x5555, 0x4444, 0x2492, 0x3333, 0x5A5A, 0x9249, 0x6DB6, 0xEEEE, 0xDBDB, 0xB5AD};
 inline const FxDef kFx[FX_COUNT] = {
@@ -236,7 +257,7 @@ inline const FxDef kFx[FX_COUNT] = {
     {"SUPERVOID REVERB", {"PRE","DEC","FREQ","GAIN","HPF","LPF","","MIX"}, "Reverb. PRE pre-delay, DEC length (127 = infinite), FREQ+GAIN darken the tail, HPF/LPF filter what goes in.", {10,80,90,90,20,110,0,64}},
     {"LOW-PASS FILTER", {"SPD","DEP","SPH","LAG","FREQ","RESO","SPRD",""}, "24 dB low-pass with its own tempo LFO. SPD in steps, LAG offsets left/right, SPRD splits the cutoff.", {64,64,0,0,90,30,64,0}},
     {"DEGRADER", {"BR","OVER","SRR","DROP","RATE","DEP","FREZ","F.TIM"}, "Lo-fi: bits, overdrive, rate reduction, random dropouts, ring mod (RATE/DEP), random stutters (FREZ, length F.TIM).", {0,0,0,0,40,0,0,32}},
-    {"COMPRESSOR", {"THR","ATK","REL","MUP","RAT","","SCF","MIX"}, "Compressor. RAT steps through 1.5 to 20. SCF filters what it listens to (left low-pass = pumping, right high-pass = less pumping). MIX = parallel.", {90,20,60,0,48,0,64,127}},
+    {"COMPRESSOR", {"THR","ATK","REL","MUP","RAT","SCS","SCF","MIX"}, "Compressor. RAT steps through 1.5 to 20. SCS (bus and mix tracks): what it listens to, its own input or another track or bus, for ducking and pumping. SCF filters what it listens to (left low-pass = pumping, right high-pass = less pumping). MIX = parallel.", {90,20,60,0,48,0,64,127}},
     {"COMB +/- FILTER", {"SPD","DEP","SPH","DTUN","FREQ","FDBK","LPF","MIX"}, "Tuned metallic resonance. FDBK right = string-like, left = hollow. Can get loud.", {64,0,0,64,64,90,100,64}},
     {"CHANNEL EQ", {"GAIN1","GAIN2","GAIN3","HPF","FRQ1","FRQ2","FRQ3","LPF"}, "EQ in the order high-pass > low shelf > mid band > high shelf > low-pass. GAIN1-3 boost or cut (centre = flat) at FRQ1-3.", {64,64,64,0,40,70,100,127}},
     {"CHRONO PITCH", {"TUNE","WIN","FDBK","DEP","HPF","LPF","SPD","MIX"}, "Grain pitch shifter. TUNE in semitones (plus/minus 2 octaves, centre = none), WIN grain size (small = grainy), FDBK feeds the shifted sound back in (rising or falling cascades), DEP and SPD add LFO wobble, HPF/LPF filter the wet sound.", {64,64,0,0,0,127,32,64}},

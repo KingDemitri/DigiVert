@@ -342,6 +342,23 @@ int main() {
         double a = 0, b2 = 0, d = 0; fin = true; for (size_t k = 0; k < std::min(cl.L.size(), dr.L.size()); ++k) { a += cl.L[k] * cl.L[k]; b2 += dr.L[k] * dr.L[k]; d += (cl.L[k] - dr.L[k]) * (cl.L[k] - dr.L[k]); if (!(std::fabs(dr.L[k]) < 4)) fin = false; }
         std::printf("  master overdrive: level %.2f dB, difference %.1f dB\n", 10 * std::log10(b2 / a), 10 * std::log10(d / a));
         CHECK(fin && std::fabs(10 * std::log10(b2 / a)) < 9 && 10 * std::log10(d / a) > -20, "master overdrive changes the sound and stays in a sensible level range");
+        // compressor sidechain: a bus compressor keyed from track 2 ducks track 1's sound on bus 1
+        for (int t = 0; t < NUM_TRACKS; ++t) freshTrack(E, t);
+        E.setTrackSample(0, sineSample(sr, 3.0, {220})); E.setTrackSample(1, makeKitSample(0, sr));
+        E.base[0][ROUT].store(1); E.base[1][ROUT].store(6);           // track 1 -> bus 1, track 2 -> OUT 3 (heard only as the key)
+        E.base[8][FX1T].store(FX_COMP); { const float kd[8] = {20, 5, 60, 0, 127, 0, 64, 127}; for (int k = 0; k < 8; ++k) E.base[8][F1A + k].store(kd[k]); }
+        E.noteOn(0, 57, 1, -1, false); auto self = renderSolo(E, sr, 0.6);
+        E.allOff(); renderSolo(E, sr, 0.3); E.base[8][F1F].store(127.0f / 12.0f * 2.0f);   // SCS = TRK2
+        E.noteOn(0, 57, 1, -1, false); E.noteOn(1, 60, 1, -1, false); auto keyed = renderSolo(E, sr, 0.6);
+        auto rmsW = [&](const Cap& cc, double a2, double b3) { double e2 = 0; size_t i0 = (size_t)(a2 * sr), i1 = (size_t)(b3 * sr); for (size_t k = i0; k < i1; ++k) e2 += cc.L[k] * cc.L[k]; return std::sqrt(e2 / (double)(i1 - i0)); };
+        std::printf("  bus comp keyed by TRK2: %.3f (own input %.3f)\n", rmsW(keyed, 0.02, 0.12), rmsW(self, 0.02, 0.12));
+        CHECK(rmsW(keyed, 0.02, 0.12) < rmsW(self, 0.02, 0.12) * 0.7, "compressor sidechain (SCS) ducks a bus from another track");
+        // FX LFO: square LFO on SEND 1 level makes the send come and go
+        for (int t = 0; t < NUM_TRACKS; ++t) freshTrack(E, t); E.setTrackSample(0, sineSample(sr, 3.0, {220}));
+        E.base[0][ROUT].store(6); E.base[0][SND1].store(64); E.base[12][FX1T].store(FX_BYPASS);
+        E.base[0][XL1DST].store(17); E.base[0][XL1WAV].store(2); E.base[0][XL1DEP].store(63); E.base[0][XL1MOD].store(0); E.base[0][XL1SPD].store(32); E.base[0][XL1MUL].store(3);
+        E.noteOn(0, 57, 1, -1, false); { auto cc = renderSolo(E, sr, 1.0, 128); double mn = 9, mx = 0; for (int w = 0; w < 20; ++w) { double e2 = 0; for (int k = 0; k < 2400; ++k) e2 += cc.L[(size_t)(w * 2400 + k)] * cc.L[(size_t)(w * 2400 + k)]; e2 = std::sqrt(e2 / 2400); mn = std::min(mn, e2); mx = std::max(mx, e2); }
+          std::printf("  FX LFO on SEND 1: level %.3f .. %.3f\n", mn, mx); CHECK(mx > 0.05 && mn < mx * 0.2, "FX LFO moves a send level (square wave turns the send on and off)"); }
         for (int t = 0; t < NUM_TRACKS; ++t) freshTrack(E, t); for (int t = 0; t < 8; ++t) E.setTrackSample(t, makeKitSample(t, sr));
     }
     // ---------------- stage 4: FX library ----------------

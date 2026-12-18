@@ -7,7 +7,9 @@ Feature map: https://claude.ai/artifact/RaDm9hCppWD5Z9fUdm2e2S
 - All 23 Tonverk FX machines: Channel EQ, Chrono Pitch, Comb ±, Compressor, Daisy Delay, Degrader, Dirtshaper, Filter Folder, Filterbank, Frequency Warper, Infinite Flanger, Low-pass Filter, Multimode Filter, Panoramic Chorus, Parametric EQ, Phase 98, Pulse Gate, Rumsklang Reverb, Saturator Delay, Steel Box Reverb, Supervoid Reverb, Transient Ctrl, Warble. Each slot lists only the effects the hardware allows there (track, bus, send, mix), in its order; picking one loads its starting settings.
 - Digitakt II send chain: a send track can feed the sends after it (chorus > delay > reverb).
 - Master overdrive (MOVD) on the mix track, after its effect.
-- Still to come in stage 4: Pulse Gate pattern editor (16 steps with levels; now 12 preset patterns), FX LFOs, compressor sidechain sources.
+- FX LFOs: audio tracks get FX LFO 1 and 2 (MOD page), bus/send/mix tracks get LFO 1 and 2; they move any FX knob or send level, and LFO 2 can move LFO 1.
+- Compressor sidechain source (SCS) on bus and mix tracks: its own input, a track or a bus.
+- Still to come in stage 4: Pulse Gate pattern editor (16 steps with levels; now 12 preset patterns).
 
 ## Stage 3: synth machines
 - Grainer: up to 8 grains per voice; RAND / SYNC / OSC modes (SYNC: density and size set the note value together; Ctrl/Alt-drag snaps both to steps of 16); density, size (10 ms-2 s), position, scan, spread, pan, amount, direction, window fade and shape. OSC mode lines grains up so they stay in tune.
@@ -45,7 +47,7 @@ Feature map: https://claude.ai/artifact/RaDm9hCppWD5Z9fUdm2e2S
 - Separate outputs: in FL's plugin wrapper, enable the extra outputs and pick a mixer insert for each OUT; then set a track's ROUT to that OUT.
 
 ## Next stages
-4 (rest): Pulse Gate editor, FX LFOs, sidechain sources · 5 patterns/song mode, arpeggiator, chord mode, Euclidean, Auto Sampler, presets.
+4 (rest): Pulse Gate editor · 5 patterns/song mode, arpeggiator, chord mode, Euclidean, Auto Sampler, presets.
 
 ## Build
 `cmake -B build && cmake --build build --target Digivert_VST3` (GitHub Actions builds Windows, macOS and Linux and runs pluginval).

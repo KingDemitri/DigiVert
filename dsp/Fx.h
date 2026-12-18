@@ -5,7 +5,7 @@
 
 namespace dv {
 
-struct FxCtx { float sr = 48000, bpm = 120, stepsPerSec = 8; bool noteTrig = false, gate = false, playing = false; double stepPos = -1; int loopSteps = 16; };
+struct FxCtx { float sr = 48000, bpm = 120, stepsPerSec = 8; bool noteTrig = false, gate = false, playing = false; double stepPos = -1; int loopSteps = 16; const float* scL = nullptr; const float* scR = nullptr; };
 
 struct FxSlot {
     DelayLine dl[2];          // delay / chorus / comb / freeze buffer
@@ -178,7 +178,7 @@ struct FxSlot {
                 const float scf = p[6] - 64; op[0].setHz(knobHz(64 + scf * 1.9f), sr);
                 const float ca = std::exp(-1.0f / (atk * sr)), cr = std::exp(-1.0f / (rel * sr)), g0 = dbToGain(mup);
                 for (int i = 0; i < n; ++i) {
-                    float sc = (L[i] + R[i]) * 0.5f; sc = scf < -1 ? op[0].lp(sc) : scf > 1 ? op[0].hp(sc) : sc;
+                    float sc = c.scL ? (c.scL[i] + c.scR[i]) * 0.5f : (L[i] + R[i]) * 0.5f; sc = scf < -1 ? op[0].lp(sc) : scf > 1 ? op[0].hp(sc) : sc;
                     const float lv = std::fabs(sc); env = lv > env ? lv + (env - lv) * ca : lv + (env - lv) * cr;
                     const float db = 20.0f * std::log10(env + 1e-9f); const float over = db - thr;
                     const float gr = over > 0 ? dbToGain(-over * (1.0f - 1.0f / ratio)) : 1.0f;

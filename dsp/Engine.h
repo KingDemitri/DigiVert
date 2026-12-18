@@ -146,6 +146,7 @@ struct Engine {
     float subOvl[8][NUM_SUB][NUM_P];
     Voice voices[8][MAX_VOICES];
     FxSlot fx[NUM_TRACKS][2];
+    Lfo xlfo[NUM_TRACKS][2]; float xmod[NUM_TRACKS][20] = {};   // FX LFOs and their offsets: [0..15] FX knobs, [16..18] sends
     Lfo trackLfo[8][2];
     bool lastCond[NUM_TRACKS] = {}, hadCond[NUM_TRACKS] = {};
     bool lastCondSub[8][NUM_SUB] = {}, hadCondSub[8][NUM_SUB] = {};
@@ -922,11 +923,30 @@ struct Engine {
         }
         // FX, routing, mixing (block level)
         FxCtx ctx; ctx.sr = sr; ctx.bpm = bpm;
+        // FX LFOs (block rate): LFO 2 first so it can move LFO 1's speed or depth
+        for (int t = 0; t < NUM_TRACKS; ++t) {
+            for (auto& m : xmod[t]) m = 0;
+            if (pv(t, XL1DEP) == 0 && pv(t, XL2DEP) == 0) continue;
+            const float sps = bpm / 60.0f * 4.0f * kSpeeds[pat.t[t].speed];
+            if (trigged[t]) { xlfo[t][0].trig((int)pv(t, XL1MOD), pv(t, XL1SPH)); xlfo[t][1].trig((int)pv(t, XL2MOD), pv(t, XL2SPH)); }
+            float spd1 = pv(t, XL1SPD), dep1 = pv(t, XL1DEP);
+            const float o2 = xlfo[t][1].run(n, sr, sps, pv(t, XL2SPD), kMult[std::max(0, std::min(11, (int)pv(t, XL2MUL)))], pv(t, XL2FAD), (int)pv(t, XL2WAV), pv(t, XL2SPH), (int)pv(t, XL2MOD)) * pv(t, XL2DEP) / 64.0f;
+            const int d2 = (int)pv(t, XL2DST);
+            if (d2 == 20) spd1 = clampf(spd1 + o2 * 64.0f, -64, 63); else if (d2 == 21) dep1 = clampf(dep1 + o2 * 64.0f, -64, 63); else if (d2 >= 1 && d2 <= 19) xmod[t][d2 - 1] += o2 * 127.0f;
+            const float o1 = xlfo[t][0].run(n, sr, sps, spd1, kMult[std::max(0, std::min(11, (int)pv(t, XL1MUL)))], pv(t, XL1FAD), (int)pv(t, XL1WAV), pv(t, XL1SPH), (int)pv(t, XL1MOD)) * dep1 / 64.0f;
+            const int d1 = (int)pv(t, XL1DST); if (d1 >= 1 && d1 <= 19) xmod[t][d1 - 1] += o1 * 127.0f;
+        }
         auto fxRun = [&](int t, int slot) {
             const int type = (int)pv(t, slot == 0 ? FX1T : FX2T); if (type == FX_BYPASS) return;
-            float p[8]; for (int i = 0; i < 8; ++i) p[i] = pv(t, (slot == 0 ? F1A : F2A) + i);
+            float p[8]; for (int i = 0; i < 8; ++i) p[i] = clampf(pv(t, (slot == 0 ? F1A : F2A) + i) + xmod[t][slot * 8 + i], 0, 127);
             ctx.stepsPerSec = bpm / 60.0f * 4.0f * kSpeeds[pat.t[t].speed]; ctx.noteTrig = trigged[t];
             ctx.loopSteps = pat.t[t].length; ctx.playing = hi.playing; ctx.stepPos = hi.playing ? hi.ppq * 4.0 * kSpeeds[pat.t[t].speed] : -1.0;
+            ctx.scL = ctx.scR = nullptr;
+            if (type == FX_COMP && t >= 8 && kindOf(t) != TK_SEND) {   // sidechain source (bus and mix tracks): 1-8 tracks, 9-12 buses
+                const int scs = std::max(0, std::min(12, (int)std::lround(p[5] / 127.0f * 12.0f)));
+                const int src = scs == 0 ? -1 : scs <= 8 ? scs - 1 : 8 + (scs - 9);
+                if (src >= 0 && src != t) { ctx.scL = trk[src][0]; ctx.scR = trk[src][1]; }
+            }
             ctx.gate = false; if (t < 8) for (const auto& v : voices[t]) if (v.active && v.gate) { ctx.gate = true; break; }
             fx[t][slot].process(type, p, trk[t][0], trk[t][1], n, ctx, kindOf(t) == TK_SEND);
         };
@@ -941,7 +961,7 @@ struct Engine {
             const float lv = levelGain(pv(t, LEVEL));
             float* src[2] = {trk[t][0], trk[t][1]};
             for (int s = 0; s < 3; ++s) { if (kindOf(t) == TK_SEND && 12 + s <= t) continue;   // sends only feed later sends (Digitakt chorus > delay > reverb), so no loops
-                const float g = pv(t, SND1 + s) / 127.0f; if (g > 0.001f && t != 12 + s) { float* d[2] = {trk[12 + s][0], trk[12 + s][1]}; for (int c = 0; c < 2; ++c) for (int i = 0; i < n; ++i) d[c][i] += src[c][i] * g * lv; } }
+                const float g = clampf(pv(t, SND1 + s) + xmod[t][16 + s], 0, 127) / 127.0f; if (g > 0.001f && t != 12 + s) { float* d[2] = {trk[12 + s][0], trk[12 + s][1]}; for (int c = 0; c < 2; ++c) for (int i = 0; i < n; ++i) d[c][i] += src[c][i] * g * lv; } }
             addTo(r, lv, src);
         };
         auto addInj = [&](int t, int k) { for (int c = 0; c < 2; ++c) for (int i = 0; i < n; ++i) trk[t][c][i] += inj[t][k][c][i]; };

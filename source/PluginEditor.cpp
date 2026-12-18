@@ -204,9 +204,10 @@ const char* DigivertEditor::subTitle(int i) const {
         const char* const* t = m == M_WAVEFINDER ? wf : srcKnobs2(m) ? syn : smp; return i >= 0 && i < 3 ? t[i] : nullptr;
     }
     if (track < 8 && page == 2 && hasMachFilter(machine())) return i == 0 ? "FLTR" : nullptr;
-    return i >= 0 && i < 3 ? kPages[page][i].title : nullptr;
+    if (track >= 8 && page == 5) { static const char* t2[2] = {"LFO 1", "LFO 2"}; return i >= 0 && i < 2 ? t2[i] : nullptr; }
+    return i >= 0 && i < 5 ? kPages[page][i].title : nullptr;
 }
-int DigivertEditor::numSub() const { int n = 0; for (int i = 0; i < 3; ++i) if (subTitle(i)) ++n; return std::max(1, n); }
+int DigivertEditor::numSub() const { int n = 0; for (int i = 0; i < 5; ++i) if (subTitle(i)) ++n; return std::max(1, n); }
 int DigivertEditor::knobParam(int i) const {
     const auto kind = kindOf(track);
     if (kind != TK_AUDIO && (page == 1 || page == 2 || page == 3 || page == 0)) { if (page == 0 && i < 4) return kPages[0][0].knob[i]; return -1; }
@@ -214,7 +215,7 @@ int DigivertEditor::knobParam(int i) const {
     if (kind == TK_SEND && page == 4 && sub == 2) { static const int m[8] = {-1, SND2, SND3, ROUT, -1, -1, FX1T, -1};
         if ((m[i] == SND2 && track >= 13) || (m[i] == SND3 && track >= 14)) return -1; return m[i]; }
     if ((kind == TK_SEND || kind == TK_MIX) && page == 4 && sub == 1) return -1;
-    if (kind != TK_AUDIO && page == 5) return -1;       // bus/send/mix LFOs come with the FX library
+    if (kind != TK_AUDIO && page == 5) { const int s5 = std::min(sub, 1); return (s5 == 0 ? XL1SPD : XL2SPD) + i; }   // bus/send/mix: LFO 1/2 move the FX
     if (kind != TK_AUDIO && page == 6) { return i == 6 ? LEVEL : -1; }
     const int s = std::min(sub, numSub() - 1);
     int p = kPages[page][s].knob[i];
@@ -348,6 +349,13 @@ juce::String DigivertEditor::fmtParam(int p, float v) const {
         case ROUT: return kRouteNames[juce::jlimit(0, 11, iv)];
         case FX1T: case FX2T: return kFx[juce::jlimit(0, FX_COUNT - 1, iv)].name;
         case L1MUL: case L2MUL: { const int m = kMult[juce::jlimit(0, 11, iv)]; return m >= 1024 ? juce::String(m / 1024) + "K" : juce::String(m); }
+        case XL1DST: case XL2DST: { const int d = juce::jlimit(0, 21, iv);
+            if (d >= 1 && d <= 16) { const int sl = (d - 1) / 8, ty = (int)proc.getParam(track, sl ? FX2T : FX1T); const char* kn = kFx[ty].knob[(d - 1) % 8];
+                if (kn && *kn) return juce::String("FX") + juce::String(sl + 1) + ":" + kn; }
+            return kXlDestNames[d]; }
+        case XL1MUL: case XL2MUL: return juce::String(kMult[juce::jlimit(0, 11, iv)]);
+        case XL1WAV: case XL2WAV: return kWaveNames[juce::jlimit(0, 6, iv)];
+        case XL1MOD: case XL2MOD: return kLfoModeNames[juce::jlimit(0, 4, iv)];
         case L1DST: case L2DST: case MDST: return iv <= 0 ? juce::String("NONE") : juce::String(kPageNames[kParams[iv - 1].page]) + ":" + kParams[iv - 1].name;
         case L1WAV: case L2WAV: return kWaveNames[juce::jlimit(0, 6, iv)];
         case L1MOD: case L2MOD: return kLfoModeNames[juce::jlimit(0, 4, iv)];
@@ -401,6 +409,7 @@ juce::String DigivertEditor::fmtParam(int p, float v) const {
             if (kx == 7) { static const char* m[5] = {"1/4x","1/2x","1x","2x","4x"}; return m[juce::jlimit(0, 4, iv / 26)]; }
         }
         if (type == FX_FOLDER && kx == 6) { static const char* m[8] = {"LP4","LP2","BP2","HP2","LP NOTCH","NOTCH 1","NOTCH 2","OFF"}; return m[juce::jlimit(0, 7, iv / 16)]; }
+        if (type == FX_COMP && kx == 5) return kScsNames[juce::jlimit(0, 12, (int)std::lround(v / 127.0f * 12.0f))];
         if (type == FX_TRANS && kx == 2) return iv >= 64 ? "POST" : "PRE";
         if (type == FX_TRANS && kx == 3 && iv <= 0) return "OFF";
         if (type == FX_CHRONO && kx == 0) { const int st = juce::jlimit(-24, 24, iv - 64); return (st > 0 ? "+" : "") + juce::String(st) + " st"; }
@@ -419,7 +428,8 @@ void DigivertEditor::refreshKnobs() {
         juce::String tip = kParams[p].help;
         if (p >= F1A && p <= F2H) {
             const int slot = p >= F2A ? 1 : 0, type = (int)proc.getParam(track, slot ? FX2T : FX1T), idx = p - (slot ? F2A : F1A);
-            k.name = kFx[type].knob[idx]; if (k.name.isEmpty()) { k.set = nullptr; k.setTooltip({}); k.repaint(); continue; }
+            k.name = kFx[type].knob[idx]; if (type == FX_COMP && idx == 5 && (kindOf(track) == TK_AUDIO || kindOf(track) == TK_SEND)) k.name = {};
+            if (k.name.isEmpty()) { k.set = nullptr; k.setTooltip({}); k.repaint(); continue; }
             tip = juce::String(kFx[type].name) + ": " + kFx[type].help;
         }
         k.get = [this, i] { const int pid = knobParam(i); return pid < 0 ? 0.0f : paramValue(pid); };
@@ -480,7 +490,7 @@ void DigivertEditor::selectStep(int s) { stepSel = (stepSel == s) ? -1 : s; refr
 // geometry (design coordinates)
 juce::Rectangle<int> DigivertEditor::trackRect(int t) const { return {12, 70 + t * 38, 200, 34}; }
 juce::Rectangle<int> DigivertEditor::pageTabRect(int i) const { return {230 + i * 137, 70, 131, 34}; }
-juce::Rectangle<int> DigivertEditor::subTabRect(int i) const { return {230 + i * 160, 110, 154, 26}; }
+juce::Rectangle<int> DigivertEditor::subTabRect(int i) const { return numSub() > 3 ? juce::Rectangle<int>{230 + i * 124, 110, 118, 26} : juce::Rectangle<int>{230 + i * 160, 110, 154, 26}; }
 juce::Rectangle<int> DigivertEditor::stepRect(int s) const { return {230 + s * 60, 640, 56, 64}; }
 juce::Rectangle<int> DigivertEditor::seqPageRect(int i) const { return {600 + i * 36, 600, 32, 28}; }
 
@@ -506,7 +516,7 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
     auto& e = ed; auto& pr = e.proc;
     g.fillAll(pal::bg);
     g.setColour(pal::accent); g.setFont(juce::FontOptions(30.0f, juce::Font::bold)); g.drawText("DIGIVERT", 14, 10, 220, 40, juce::Justification::centredLeft);
-    g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("stage 3 build", 196, 22, 140, 20, juce::Justification::centredLeft);
+    g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("stage 4 build", 196, 22, 140, 20, juce::Justification::centredLeft);
     // tracks
     for (int t = 0; t < NUM_TRACKS; ++t) {
         auto r = e.trackRect(t).toFloat(); const bool on = t == e.track;

@@ -44,7 +44,9 @@ private:
     juce::Rectangle<int> trackRect(int t) const, stepRect(int s) const, pageTabRect(int i) const, subTabRect(int i) const, seqPageRect(int i) const;
     void toggleHelp();
     void loadSampleDialog();
+  public:
     int knobParam(int i) const;
+  private:
   public:   // used by the headless test
     int machine() const { return track < 8 ? (int)std::round(proc.getParam(track, dv::MACH)) : 0; }
     bool subMode() const { return track < 8 && machine() == dv::M_SUB; }
