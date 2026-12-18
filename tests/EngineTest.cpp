@@ -403,10 +403,14 @@ int main() {
         { float kn[8] = {76, 64, 0, 0, 0, 127, 32, 127}; auto L = tone(300, 1.5, 0.5), R = L; runFx(FX_CHRONO, kn, L, R, false, c);
           const double f = peakHz(L, 24000, 60000, 400, 800); std::printf("  chrono pitch +12 on 300 Hz: %.0f Hz\n", f); CHECK(std::fabs(f - 600) < 4, "chrono pitch +12 semitones doubles the pitch"); }
         // pulse gate 1/8 pattern opens and closes 4 times per beat at 120 BPM (8 steps/s, every other step)
-        { float kn[8] = {0, 40, 0, 127, 0, 1, 16, 52}; for (int k = 0; k < 8; ++k) { (void)k; } kn[5] = 127.0f / 11.0f * 1.0f;
+        { float kn[8] = {0, 40, 0, 127, 0, 1, 16, 52}; for (int k = 0; k < 8; ++k) { (void)k; } kn[5] = 127.0f / 12.0f * 2.0f;   // preset 1/8
           auto L = tone(200, 2, 0.5), R = L; runFx(FX_PULSE, kn, L, R, false, c, 1000000);
           int opens = 0; bool on = false; for (size_t i = 0; i < L.size(); i += 96) { double e2 = 0; for (size_t k = 0; k < 96 && i + k < L.size(); ++k) e2 += std::fabs(L[i + k]); const bool now = e2 / 96 > 0.1; if (now && !on) ++opens; on = now; }
           std::printf("  pulse gate opens in 2 s: %d\n", opens); CHECK(opens >= 7 && opens <= 9, "pulse gate 1/8 pattern gates 4 times per second at 120 BPM"); }
+        { uint8_t pg[16] = {127,0,0,0, 64,0,0,0, 127,0,0,0, 64,0,0,0}; FxCtx c3 = c; c3.pulse = pg; float kn[8] = {0, 40, 0, 127, 0, 0, 16, 60};
+          auto L = tone(200, 2, 0.5), R = L; auto slot = std::make_unique<FxSlot>(); slot->prepare(fsr, 2.0f); for (size_t o = 0; o < L.size(); o += B) slot->process(FX_PULSE, kn, L.data() + o, R.data() + o, (int)std::min<size_t>(B, L.size() - o), c3, false);
+          const double a1 = rms(L, 300, 1800), a2 = rms(L, 24300, 25800), gap = rms(L, 6600, 8400);   // 8 steps/s = 6000 samples per step; GATE 40 = open about 1/3 of a step
+          std::printf("  pulse gate EDIT: full %.3f, half %.3f, closed %.3f\n", a1, a2, gap); CHECK(a1 > 0.25 && std::fabs(a2 / a1 - 0.5) < 0.1 && gap < 0.02, "pulse gate EDIT pattern uses each step's strength"); }
         // transient ctrl at centre leaves the level alone; ATK up makes a drum hit's start louder
         { float kn[8]; for (int k = 0; k < 8; ++k) kn[k] = kFx[FX_TRANS].def[k]; auto L = tone(150, 1, 0.5), R = L; runFx(FX_TRANS, kn, L, R, false, c);
           CHECK(std::fabs(rms(L, 24000, 48000) / (0.5 / std::sqrt(2.0)) - 1) < 0.05, "transient ctrl at centre leaves the level alone");

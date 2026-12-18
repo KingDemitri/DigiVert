@@ -184,7 +184,7 @@ inline const ParamDef kParams[NUM_P] = {
     {"o2ap","A.POS",-64,63,0,PG_SRC,false,"How much the animation moves oscillator 2's wavetable position."},
     {"o2an","ANIM",0,11,0,PG_SRC,true,"Animation shape for oscillator 2 (the last shape uses oscillator 1's table as the loop)."},
     {"wmix","MIX",0,127,64,PG_SRC,false,"Balance between the main oscillator and the six detuned swarm copies. 0 = main only, 127 = about equal."},
-    {"wdtn","DTUN",0,127,40,PG_SRC,false,"How far apart the swarm copies are detuned. Low = slow chorus-like beating, high = wide and dissonant."},
+    {"wdtn","DTUN",0,127,40,PG_SRC,false,"How far apart the swarm copies are detuned, on the classic supersaw curve: gentle beating for most of the range, then it opens up fast in the last tenth (outer copies about 2 semitones away at 127)."},
     {"moct","M.OCT",-2,0,0,PG_SRC,true,"Drops the main oscillator one or two octaves under the swarm, for weight. The swarm stays where it is."},
     {"wrtg","RTRG",0,3,0,PG_SRC,true,"Which oscillators restart their waveform on each note: OFF (none: every note sounds slightly different), MAIN, SWARM, or ON (all: punchy and identical every time)."},
     {"amix","A.MIX",-64,63,0,PG_SRC,false,"How much the animation moves MIX."},
@@ -248,7 +248,7 @@ inline const int kFxMenu[FX_COUNT] = { FX_BYPASS, FX_CHEQ, FX_CHRONO, FX_COMB, F
     FX_WARPER, FX_FLANGER, FX_LPF, FX_MMF, FX_CHORUS, FX_PEQ, FX_PHASE98, FX_PULSE, FX_RUMSK, FX_DELAY, FX_STEEL, FX_REVERB, FX_TRANS, FX_WARBLE };
 inline const char* kXlDestNames[22] = {"NONE","FX1:A","FX1:B","FX1:C","FX1:D","FX1:E","FX1:F","FX1:G","FX1:H","FX2:A","FX2:B","FX2:C","FX2:D","FX2:E","FX2:F","FX2:G","FX2:H","SEND 1","SEND 2","SEND 3","FXLFO1:SPD","FXLFO1:DEP"};
 inline const char* kScsNames[13] = {"SELF","TRK1","TRK2","TRK3","TRK4","TRK5","TRK6","TRK7","TRK8","BUS1","BUS2","BUS3","BUS4"};
-inline const char* kPulsePatNames[12] = {"1/4","1/8","OFFBEAT","3-3-2","GALLOP","SYNCO","DOTTED","2+1","TRANCE 1","TRANCE 2","BROKEN","RANDOM"};
+inline const char* kPulsePatNames[13] = {"EDIT","1/4","1/8","OFFBEAT","3-3-2","GALLOP","SYNCO","DOTTED","2+1","TRANCE 1","TRANCE 2","BROKEN","RANDOM"};
 inline const uint16_t kPulsePats[11] = {0x1111, 0x5555, 0x4444, 0x2492, 0x3333, 0x5A5A, 0x9249, 0x6DB6, 0xEEEE, 0xDBDB, 0xB5AD};
 inline const FxDef kFx[FX_COUNT] = {
     {"BYPASS", {"","","","","","","",""}, "No effect.", {0,0,0,0,0,0,0,0}},
@@ -270,7 +270,7 @@ inline const FxDef kFx[FX_COUNT] = {
     {"MULTIMODE FILTER", {"ATK","DEC","SUS","REL","FREQ","RESO","TYPE","ENV"}, "Filter that morphs low-pass > band-pass > high-pass (TYPE), with its own envelope (ATK DEC SUS REL, amount ENV, centre = none) triggered by the track's notes.", {0,64,0,40,80,20,0,64}},
     {"PARAMETRIC EQ", {"GAIN1","GAIN2","GAIN3","Q3","FRQ1","FRQ2","FRQ3","Q2"}, "Low shelf (GAIN1/FRQ1) plus two bands with adjustable width (Q2, Q3). Gains: centre = flat.", {64,64,64,40,40,70,100,40}},
     {"PHASE 98", {"SPD","DEP","SHP","LAG","FREQ","FDBK","STG","MIX"}, "Phaser that blends 4-stage and 6-stage (STG). SHP morphs the LFO from falling ramp to triangle to rising ramp, LAG offsets left/right.", {32,64,64,20,64,60,64,127}},
-    {"PULSE GATE", {"ATK","GATE","REL","DEPTH","START","PATT","LEN","SPEED"}, "Trance-style rhythmic gate. PATT picks the gate pattern (RANDOM makes a new one each cycle), LEN its length in steps, SPEED how fast it runs against the tempo. ATK/GATE/REL shape each gate, DEPTH how deep it cuts. START: NOTE restarts on each note, SEQ+NOTE also on play, SEQ+FREE on play and pattern loop.", {2,64,10,127,0,1,16,2}},
+    {"PULSE GATE", {"ATK","GATE","REL","DEPTH","START","PATT","LEN","SPEED"}, "Trance-style rhythmic gate. PATT picks the gate pattern: EDIT is this track's own pattern (set the 16 steps and their strength in the editor under the knobs), or a preset (RANDOM makes a new one each cycle). LEN its length in steps, SPEED how fast it runs against the tempo. ATK/GATE/REL shape each gate, DEPTH how deep it cuts. START: NOTE restarts on each note, SEQ+NOTE also on play, SEQ+FREE on play and pattern loop.", {2,64,10,127,0,0,16,60}},
     {"RUMSKLANG REVERB", {"PRE","EARLY","DAMP","SIZE","LOWC","HIGHC","",""}, "Big-space reverb for send tracks. EARLY early reflections, DAMP darkens the tail as it fades, SIZE length (about 0.4 to 20 seconds), LOWC/HIGHC filter the reverb.", {10,40,50,64,20,110,0,0}},
     {"STEEL BOX REVERB", {"PRE","FDBK","BRIT","SIZE","LOWC","DIFF","WDTH","MIX"}, "Character reverb in the style of early digital and 90s plate reverbs, with deliberately wide ranges. FDBK decay, BRIT brightness, DIFF smears the input, WDTH stereo width.", {0,80,80,64,10,90,100,64}},
     {"TRANSIENT CTRL", {"ATK","SUS","POS","GATE","BAND","SENS","GAIN","MIX"}, "Shapes punch (ATK) and body (SUS), centre = unchanged. GATE noise gate threshold (0 = off), POS puts it before or after the mix. BAND makes detection listen to lows (left) or highs (right). SENS how strongly it reacts.", {64,64,0,0,64,64,64,127}},

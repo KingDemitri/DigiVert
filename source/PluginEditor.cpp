@@ -404,7 +404,7 @@ juce::String DigivertEditor::fmtParam(int p, float v) const {
         const int kx = p - (slot ? F2A : F1A);
         if (type == FX_PULSE) {
             if (kx == 4) { static const char* m[3] = {"NOTE","SEQ+NOTE","SEQ+FREE"}; return m[juce::jlimit(0, 2, iv / 43)]; }
-            if (kx == 5) return kPulsePatNames[juce::jlimit(0, 11, (int)(v / 127.0f * 11.0f + 0.5f))];
+            if (kx == 5) return kPulsePatNames[juce::jlimit(0, 12, (int)(v / 127.0f * 12.0f + 0.5f))];
             if (kx == 6) return juce::String(juce::jlimit(1, 16, iv)) + " steps";
             if (kx == 7) { static const char* m[5] = {"1/4x","1/2x","1x","2x","4x"}; return m[juce::jlimit(0, 4, iv / 26)]; }
         }

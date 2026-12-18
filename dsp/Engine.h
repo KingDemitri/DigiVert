@@ -87,7 +87,9 @@ struct Step {
 inline const float kSpeeds[7] = {0.125f, 0.25f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f};
 inline const char* kSpeedNames[7] = {"1/8X", "1/4X", "1/2X", "3/4X", "1X", "3/2X", "2X"};
 inline const float kRetrigDiv[17] = {1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80}; // rate 1/x, 1/16 = one per step
-struct TrackSeq { uint16_t length = 16; uint8_t speed = 4; Step steps[MAX_STEPS]; };
+// Pulse Gate patterns (FX slot 1 and 2): gate strength per step, 0 = closed. INIT = every other step at full strength.
+#define DV_PG_INIT {127,0,127,0,127,0,127,0,127,0,127,0,127,0,127,0}
+struct TrackSeq { uint16_t length = 16; uint8_t speed = 4; Step steps[MAX_STEPS]; uint8_t pulse[2][16] = {DV_PG_INIT, DV_PG_INIT}; };
 // Slice points as fractions of the sample (so they still fit when a step locks another sample)
 struct SliceSet { int n = 0; float st[MAX_SLICES] = {}, en[MAX_SLICES] = {}, lp[MAX_SLICES] = {}; };
 struct Pattern {
@@ -95,6 +97,15 @@ struct Pattern {
     Step sub[8][NUM_SUB][MAX_STEPS];               // subtrack lanes (share the track's length and speed)
     SliceSet slices[8];                            // Slice machine points per audio track
 };
+
+// JP-8000 supersaw curves (Szabo 2010): detune amount vs knob (0..1 -> 0..1, slow until the last 10%), main and copy levels vs MIX.
+inline float jpDetuneCurve(float x) {
+    static const double c[12] = {10028.7312891634, -50818.8652045924, 111363.4808729368, -138150.6761080548, 106649.6679158292, -53046.9642751875,
+                                 17019.9518580080, -3425.0836591318, 404.2703938388, -24.1878824391, 0.6717417634, 0.0030115596};
+    double y = 0; for (double k : c) y = y * x + k; return (float)std::max(0.0, std::min(1.0, y));
+}
+inline float jpCenterGain(float m) { return -0.55366f * m + 0.99785f; }
+inline float jpSideGain(float m) { return m <= 0 ? 0.0f : (-0.73764f * m * m + 1.2841f * m + 0.044372f) * std::min(1.0f, m * 16.0f); }   // MIX 0 = main only (Elektron manual)
 
 // ---------------- voice ----------------
 struct Grain { double pos = 0; double inc = 1; int age = 0, len = 1, atk = 1, rel = 1; float fade = 1, fadeStep = 0; bool on = false; };
@@ -582,13 +593,15 @@ struct Engine {
                     if (gmode == 5) { const double mainHz = hz * std::pow(2.0, (double)(int)std::lround(pv(t, MOCT)));
                         tInc[0] = mainHz / sr; tInc[1] = hz / sr; }
                     else tInc[o] = hz / sr;
-                    if (tb[o]) tLvl[o] = tb[o]->levelFor((float)(hz * (gmode == 5 ? 1.07 : 1.0) * uRat[U - 1]), sr);
+                    if (tb[o]) tLvl[o] = tb[o]->levelFor((float)(hz * (gmode == 5 ? 1.12 : 1.0) * uRat[U - 1]), sr);
                 }
                 if (gmode == 5) {
-                    static const float kSwOff[6] = {-1.0f, -0.62f, -0.24f, 0.24f, 0.62f, 1.0f}, kSwPan[6] = {-0.8f, 0.5f, -0.3f, 0.3f, -0.5f, 0.8f};
-                    const float dS = 0.01f + wDt * wDt * 1.0f;               // outer copies up to about a semitone away
+                    // Swarm detune: Roland JP-8000 supersaw offsets and detune curve as measured by Adam Szabo ("How to Emulate the Super Saw", 2010).
+                    // Elektron documents no numbers; Waveswarmer is the same 1 main + 6 copies design with MIX/DTUN, so this is the closest measured reference.
+                    static const float kSwOff[6] = {-0.11002313f, -0.06288439f, -0.01952356f, 0.01991221f, 0.06216538f, 0.10745242f}, kSwPan[6] = {-0.8f, 0.5f, -0.3f, 0.3f, -0.5f, 0.8f};
+                    const float dS = jpDetuneCurve(clampf(wDt, 0, 1));
                     const float ph = mp(v, t, PHAS, md) / 127.0f;
-                    for (int k = 0; k < 6; ++k) { swRat[k] = std::pow(2.0, kSwOff[k] * dS / 12.0);
+                    for (int k = 0; k < 6; ++k) { swRat[k] = 1.0 + (double)kSwOff[k] * dS;
                         v.phLfo[k] += (0.11f + 0.17f * (float)k) * (float)m / sr; v.phLfo[k] -= std::floor(v.phLfo[k]);
                         swPm[k] = ph * 0.35f * std::sin(2 * kPi * v.phLfo[k]);
                         swL[k] = std::cos((kSwPan[k] + 1) * kPi * 0.25f) * 1.414f; swR[k] = std::sin((kSwPan[k] + 1) * kPi * 0.25f) * 1.414f; }
@@ -598,7 +611,7 @@ struct Engine {
                 for (int o = 0; o < 2; ++o) if (v.prevPos[o] < 0) { v.prevPos[o] = tPos[o]; v.prevLev[o] = tLev[o]; }
             }
             const float pp0[2] = {v.prevPos[0], v.prevPos[1]}, pl0[2] = {v.prevLev[0], v.prevLev[1]}, pm0 = v.prevMix;
-            const float swG0 = 1.0f / std::sqrt(1.0f + pm0 * pm0), swG1 = 1.0f / std::sqrt(1.0f + wMix * wMix);
+            const float swG0 = jpCenterGain(pm0), swG1 = jpCenterGain(wMix);   // main oscillator level from MIX (JP-8000 curve)
             const float nmCoef = 1.0f - std::exp(-2 * kPi * 30.0f / sr);   // noise mod = slow drift (Elektron video: 'adding a bit of drift')
             const float nzA = nzCol < 0 ? std::exp(-2 * kPi * (200.0f * std::pow(100.0f, 1.0f + nzCol)) / sr) : 0.0f;
             const float nzB = nzCol > 0 ? std::exp(-2 * kPi * (20.0f * std::pow(400.0f, nzCol)) / sr) : 0.0f;
@@ -680,7 +693,7 @@ struct Engine {
                     const float nz = rng.bi();
                     if (T) {
                         const float fr = (pp0[0] + (tPos[0] - pp0[0]) * wI) * (float)(T->frames - 1);
-                        const float mx = pm0 + (wMix - pm0) * wI, gm = swG0 + (swG1 - swG0) * wI, gS = mx * gm * 0.408f;
+                        const float mx = pm0 + (wMix - pm0) * wI, gm0 = swG0 + (swG1 - swG0) * wI, gS0 = jpSideGain(mx), nrm = 0.9978f / std::sqrt(gm0 * gm0 + 6.0f * gS0 * gS0), gm = gm0 * nrm, gS = gS0 * nrm;   // same loudness at every MIX
                         v.nmz += nmCoef * (nz - v.nmz); const double fm = 1.0 + nmAmt * v.nmz * 0.8;
                         for (int u = 0; u < U; ++u) {
                             double& ph = v.oph[0][u]; const float y = T->read(tLvl[0], fr, (float)ph) * gm * 0.5f;
@@ -941,7 +954,7 @@ struct Engine {
             float p[8]; for (int i = 0; i < 8; ++i) p[i] = clampf(pv(t, (slot == 0 ? F1A : F2A) + i) + xmod[t][slot * 8 + i], 0, 127);
             ctx.stepsPerSec = bpm / 60.0f * 4.0f * kSpeeds[pat.t[t].speed]; ctx.noteTrig = trigged[t];
             ctx.loopSteps = pat.t[t].length; ctx.playing = hi.playing; ctx.stepPos = hi.playing ? hi.ppq * 4.0 * kSpeeds[pat.t[t].speed] : -1.0;
-            ctx.scL = ctx.scR = nullptr;
+            ctx.scL = ctx.scR = nullptr; ctx.pulse = pat.t[t].pulse[slot];
             if (type == FX_COMP && t >= 8 && kindOf(t) != TK_SEND) {   // sidechain source (bus and mix tracks): 1-8 tracks, 9-12 buses
                 const int scs = std::max(0, std::min(12, (int)std::lround(p[5] / 127.0f * 12.0f)));
                 const int src = scs == 0 ? -1 : scs <= 8 ? scs - 1 : 8 + (scs - 9);

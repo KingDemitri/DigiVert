@@ -5,7 +5,7 @@
 
 namespace dv {
 
-struct FxCtx { float sr = 48000, bpm = 120, stepsPerSec = 8; bool noteTrig = false, gate = false, playing = false; double stepPos = -1; int loopSteps = 16; const float* scL = nullptr; const float* scR = nullptr; };
+struct FxCtx { float sr = 48000, bpm = 120, stepsPerSec = 8; bool noteTrig = false, gate = false, playing = false; double stepPos = -1; int loopSteps = 16; const float* scL = nullptr; const float* scR = nullptr; const uint8_t* pulse = nullptr; };
 
 struct FxSlot {
     DelayLine dl[2];          // delay / chorus / comb / freeze buffer
@@ -398,7 +398,7 @@ struct FxSlot {
             }
             case FX_PULSE: {
                 static const float spdMul[5] = {0.25f, 0.5f, 1, 2, 4};
-                const int len = std::max(1, std::min(16, (int)p[6])); const int patt = std::min(11, (int)(p[5] / 127.0f * 11.0f + 0.5f));
+                const int len = std::max(1, std::min(16, (int)p[6])); const int patt = std::min(12, (int)(p[5] / 127.0f * 12.0f + 0.5f));   // 0 = EDIT (the track's own pattern)
                 const int startMode = std::min(2, (int)(p[4] / 43.0f)); const float depth = p[3] / 127.0f;
                 const float stepsPerSec = c.bpm / 60.0f * 4.0f * spdMul[std::min(4, (int)(p[7] / 26.0f))];
                 const float atk = std::max(0.0005f, knobTime(p[0] * 0.7f)), rel = std::max(0.001f, knobTime(p[2] * 0.7f)), gateFrac = p[1] / 127.0f;
@@ -411,13 +411,14 @@ struct FxSlot {
                 wasPlaying = c.playing;
                 for (int i = 0; i < n; ++i) {
                     const int cyc = (int)(pgPos / len); const int st = (int)pgPos % len; const float within = (float)(pgPos - std::floor(pgPos));
-                    if (patt == 11 && cyc != lastCycle) { pgRand = 0; for (int b = 0; b < 16; ++b) if (rng.next() < 0.55f) pgRand |= (uint16_t)(1 << b); if (!pgRand) pgRand = 1; }
+                    if (patt == 12 && cyc != lastCycle) { pgRand = 0; for (int b = 0; b < 16; ++b) if (rng.next() < 0.55f) pgRand |= (uint16_t)(1 << b); if (!pgRand) pgRand = 1; }
                     lastCycle = cyc;
-                    const uint16_t bits = patt == 11 ? pgRand : kPulsePats[patt];
-                    const bool on = (bits >> st) & 1, nextOn = (bits >> ((st + 1) % len)) & 1;
-                    // adjacent open gates merge: hold through the step end if the next step is also open
-                    const bool open = on && (within < gateFrac || nextOn);
-                    const float target = open ? 1.0f : 0.0f;
+                    float lvNow, lvNext;
+                    if (patt == 0) { lvNow = c.pulse ? c.pulse[st] / 127.0f : (st % 2 == 0 ? 1.0f : 0.0f); const int nx = (st + 1) % len; lvNext = c.pulse ? c.pulse[nx] / 127.0f : (nx % 2 == 0 ? 1.0f : 0.0f); }
+                    else { const uint16_t bits = patt == 12 ? pgRand : kPulsePats[patt - 1]; lvNow = (bits >> st) & 1 ? 1.0f : 0.0f; lvNext = (bits >> ((st + 1) % len)) & 1 ? 1.0f : 0.0f; }
+                    // adjacent open gates merge into one longer gate: the strength can change, the envelope does not retrigger
+                    const bool open = lvNow > 0 && (within < gateFrac || lvNext > 0);
+                    const float target = open ? lvNow : 0.0f;
                     gateLvl += (target - gateLvl) * (target > gateLvl ? 1.0f / (atk * sr) : 1.0f / (rel * sr));
                     gateLvl = clampf(gateLvl, 0, 1);
                     const float g = 1 - depth + depth * gateLvl;
