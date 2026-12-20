@@ -21,6 +21,7 @@ struct Knob : juce::Component, juce::SettableTooltipClient {
 struct UndoArrow : juce::Button { bool redo; explicit UndoArrow(bool r) : juce::Button(r ? "redo" : "undo"), redo(r) {}
     void paintButton(juce::Graphics&, bool over, bool down) override; };
 
+class ArrangePanel;
 class DigivertEditor : public juce::AudioProcessorEditor, public juce::FileDragAndDropTarget, private juce::Timer {
 public:
     explicit DigivertEditor(DigivertProcessor&);
@@ -31,6 +32,18 @@ public:
     bool isInterestedInFileDrag(const juce::StringArray&) override { return true; }
     void filesDropped(const juce::StringArray&, int x, int y) override;
     static constexpr int W = 1200, H = 760;
+    int selectedTrack() const { return track; }
+    void repaintAll() { refreshKnobs(); content.repaint(); }
+    // stage 5
+    void showPanel(int view);                        // -1 = hide (back to the track pages)
+    int panelView() const;
+    ArrangePanel* panel() { return arrange.get(); }
+    juce::Rectangle<int> muteRect(int t) const { return {182, 70 + t * 38 + 6, 24, 22}; }
+    juce::Rectangle<int> arpRect(int i) const { return {230 + i * 60, 428, 56, 110}; }
+    bool arpEditorVisible() const { return page == 0 && track < 8 && std::min(sub, numSub() - 1) == 1 && stepSel < 0; }
+    bool eucPageVisible() const { return page == 0 && std::min(sub, numSub() - 1) == (track < 8 ? 2 : 1); }
+    void bakeEuclid();
+    void presetMenu(); void savePresetDialog();
 private:
     struct Content : juce::Component, juce::SettableTooltipClient { DigivertEditor& ed; explicit Content(DigivertEditor& e) : ed(e) {}
         void paint(juce::Graphics& g) override; void mouseDown(const juce::MouseEvent&) override; void mouseUp(const juce::MouseEvent&) override;
@@ -95,6 +108,9 @@ private:
     juce::TextButton machBtn{"MACHINE"}, cntDown{"-"}, cntUp{"+"}, transBtn{"TRANSIENTS"}, gridBtn{"MAKE SLICE GRID"}, linBtn{"LINEAR LOCKS"}, rndBtn{"RANDOM LOCKS"},
         instBtn{"LOAD INSTRUMENT"}, rrBtn{"ROUND ROBIN"}, subBtns[9], wtLoad[2], wtMake[2];
     UndoArrow undoBtn{false}, redoBtn{true};
+    juce::TextButton ptnBtn{"PTN A01"}, songBtn{"SONG"}, smplBtn{"SAMPLER"}, presetBtn{"PRESET"}, savePresetBtn{"SAVE"}, bakeBtn{"MAKE TRIGS"};
+    std::unique_ptr<ArrangePanel> arrange;
+    int arpDrag = -1;
     Knob knobs[8], stepKnobs[9], swing;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::ApplicationProperties props;

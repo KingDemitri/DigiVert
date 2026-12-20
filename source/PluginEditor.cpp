@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include "ArrangePanel.h"
 using namespace dv;
 
 static const char* kTrackNames[NUM_TRACKS] = {"TRACK 1","TRACK 2","TRACK 3","TRACK 4","TRACK 5","TRACK 6","TRACK 7","TRACK 8",
@@ -66,6 +67,20 @@ DigivertEditor::DigivertEditor(DigivertProcessor& p) : AudioProcessorEditor(p), 
     addAndMakeVisible(content);
     for (auto* b : {&help, &loadBtn, &kitBtn, &fillBtn, &lenDown, &lenUp, &spdBtn, &clearLocks, &kindBtn}) content.addAndMakeVisible(b);
     content.addAndMakeVisible(undoBtn); content.addAndMakeVisible(redoBtn);
+    for (auto* b : {&ptnBtn, &songBtn, &smplBtn, &presetBtn, &savePresetBtn}) content.addAndMakeVisible(b);
+    content.addChildComponent(bakeBtn);
+    ptnBtn.onClick = [this] { showPanel(panelView() == 0 ? -1 : 0); };
+    songBtn.onClick = [this] { showPanel(panelView() == 1 ? -1 : 1); };
+    smplBtn.onClick = [this] { showPanel(panelView() == 2 ? -1 : 2); };
+    presetBtn.onClick = [this] { presetMenu(); };
+    savePresetBtn.onClick = [this] { savePresetDialog(); };
+    bakeBtn.onClick = [this] { bakeEuclid(); };
+    ptnBtn.setTooltip("Patterns: 8 banks of 16. Pick the next pattern, set how patterns change over (TRANSITION), build a chain, set mutes and the CHORD/SCALE setup. Click again to go back to the track pages.");
+    songBtn.setTooltip("Songs: arrange patterns in rows (16 songs, 256 rows each). The song follows FL's timeline. Click again to go back to the track pages.");
+    smplBtn.setTooltip("Auto Sampler: sample another instrument note by note into a Multi Player instrument. Click again to go back to the track pages.");
+    presetBtn.setTooltip("Load a sound onto the selected track: factory sounds by style, or your own (saved in Documents/Digivert/Presets). Loads the knobs, machine, sample or instrument, wavetables and arpeggiator.");
+    savePresetBtn.setTooltip("Save the selected track's sound as a preset. Pick or make a style folder inside Presets, then type a name.");
+    bakeBtn.setTooltip("Turn the Euclidean pattern into normal trigs (keeping any locks) and switch Euclidean mode off, so you can edit the steps by hand.");
     for (auto& k : knobs) content.addAndMakeVisible(k);
     for (auto& k : stepKnobs) content.addChildComponent(k);
     content.addAndMakeVisible(swing);
@@ -102,6 +117,8 @@ DigivertEditor::DigivertEditor(DigivertProcessor& p) : AudioProcessorEditor(p), 
     instBtn.setTooltip("Multi Player: load an SFZ file, or a folder of samples named by note (Piano_C3.wav; C4 = middle C, which FL calls C5). The same note twice becomes round robin.\n"
                        "Subtracks: load an SFZ or a folder; the first 8 samples become subtracks 1-8.");
     rrBtn.setTooltip("Round robin: when a velocity layer holds several samples, which one plays next: forward, ping-pong, reverse, random, or random without repeating.");
+    arrange = std::make_unique<ArrangePanel>(*this, proc);
+    content.addChildComponent(*arrange);
     help.setClickingTogglesState(true); fillBtn.setClickingTogglesState(true);
     help.onClick = [this] { toggleHelp(); };
     undoBtn.onClick = [this] { proc.undo(); refreshKnobs(); content.repaint(); };
@@ -143,8 +160,14 @@ DigivertEditor::DigivertEditor(DigivertProcessor& p) : AudioProcessorEditor(p), 
     auto st = [this]() -> Step& { return laneSteps()[std::max(0, stepSel)]; };
     auto upd = [this] { proc.patternChanged(); content.repaint(); };
     stepKnobs[0].lo = -1; stepKnobs[0].hi = 127; stepKnobs[0].discrete = true; stepKnobs[0].def = -1;
-    stepKnobs[0].get = [st] { return st().notes[0] == NONE8 ? -1.0f : (float)st().notes[0]; }; stepKnobs[0].set = [st, upd](float v) { st().notes[0] = v < 0 ? NONE8 : (uint8_t)v; upd(); };
-    stepKnobs[0].fmt = [](float v) { return v < 0 ? juce::String("DEF") : juce::MidiMessage::getMidiNoteName((int)v, true, true, 4); };
+    stepKnobs[0].get = [st] { return st().notes[0] == NONE8 ? -1.0f : (float)st().notes[0]; };
+    stepKnobs[0].set = [this, st, upd](float v) {   // with CHORD mode or a scale GUIDE on, the step gets the chord (up to 4 notes) the keyboard would play
+        auto& s0 = st(); for (auto& nn : s0.notes) nn = NONE8;
+        if (v >= 0) { const auto& h = proc.uiPat.hdr; int cn[4]; const int k = (h.chordOn || h.guide >= 2) ? chordNotes((int)v, h, cn) : (cn[0] = (int)v, 1);
+                      if (k == 0) s0.notes[0] = (uint8_t)v; for (int i = 0; i < k; ++i) s0.notes[i] = (uint8_t)cn[i]; }
+        upd(); };
+    stepKnobs[0].fmt = [st](float v) { if (v < 0) return juce::String("DEF"); juce::String r = juce::MidiMessage::getMidiNoteName((int)v, true, true, 4);
+        int extra = 0; for (int i = 1; i < 4; ++i) if (st().notes[i] != NONE8) ++extra; return extra ? r + " +" + juce::String(extra) : r; };
     auto byteKnob = [&](int i, float lo, float hi, uint8_t Step::*field) { auto& k = stepKnobs[i]; k.lo = lo - 1; k.hi = hi; k.def = lo - 1; k.discrete = true;
         k.get = [st, field, lo] { return st().*field == NONE8 ? lo - 1 : (float)(st().*field); }; k.set = [st, field, lo, upd](float v) { st().*field = v < lo ? NONE8 : (uint8_t)v; upd(); };
         k.fmt = [lo](float v) { return v < lo ? juce::String("DEF") : juce::String((int)v); }; };
@@ -210,11 +233,13 @@ const char* DigivertEditor::subTitle(int i) const {
     }
     if (track < 8 && page == 2 && hasMachFilter(machine())) return i == 0 ? "FLTR" : nullptr;
     if (track >= 8 && page == 5) { static const char* t2[2] = {"LFO 1", "LFO 2"}; return i >= 0 && i < 2 ? t2[i] : nullptr; }
+    if (track >= 8 && page == 0) { static const char* t0[2] = {"TRIG", "EUCLID"}; return i >= 0 && i < 2 ? t0[i] : nullptr; }
     return i >= 0 && i < 5 ? kPages[page][i].title : nullptr;
 }
 int DigivertEditor::numSub() const { int n = 0; for (int i = 0; i < 5; ++i) if (subTitle(i)) ++n; return std::max(1, n); }
 int DigivertEditor::knobParam(int i) const {
     const auto kind = kindOf(track);
+    if (kind != TK_AUDIO && page == 0 && std::min(sub, numSub() - 1) == 1) return kPages[0][2].knob[i];   // EUCLID works on bus/send/mix tracks too (their trigs restart LFOs)
     if (kind != TK_AUDIO && (page == 1 || page == 2 || page == 3 || page == 0)) { if (page == 0 && i < 4) return kPages[0][0].knob[i]; return -1; }
     if (kind == TK_MIX && page == 4 && sub == 2) { static const int m[8] = {MOVD, -1, -1, -1, -1, -1, FX1T, -1}; return m[i]; }
     if (kind == TK_SEND && page == 4 && sub == 2) { static const int m[8] = {-1, SND2, SND3, ROUT, -1, -1, FX1T, -1};
@@ -404,6 +429,14 @@ juce::String DigivertEditor::fmtParam(int p, float v) const {
             return juce::String(std::pow(2.0, v / 127.0 * 6.0 - 5.0), 3) + "x"; }
         case SROUT: return kSroutNames[juce::jlimit(0, 3, iv)];
         case CHOKE: return kChokeNames[juce::jlimit(0, 2, iv)];
+        case ARPM: return kArpModes[juce::jlimit(0, 5, iv)];
+        case ASPD: return kArpDivNames[juce::jlimit(0, 9, iv)];
+        case ARNG: return juce::String(iv) + (iv == 1 ? " OCT" : " OCTS");
+        case ANLN: return iv >= 128 ? juce::String("HOLD") : juce::String(v / 8.0f, 3) + " st";
+        case ALEN: return juce::String(iv) + " steps";
+        case EUC: return iv ? "ON" : "OFF";
+        case EOP: return kEopNames[juce::jlimit(0, 3, iv)];
+        case RO1: case RO2: case TRO: return (iv > 0 ? "+" : "") + juce::String(iv);
         case SLEN: case GRID: case GAMT: return juce::String(iv);
         case GDIR: return juce::String(iv) + "% FWD";
         case GMOD: return kGmodNames[juce::jlimit(0, 2, iv)];
@@ -525,6 +558,9 @@ juce::Rectangle<int> DigivertEditor::seqPageRect(int i) const { return {600 + i 
 
 void DigivertEditor::layout() {
     help.setBounds(1140, 12, 44, 34); undoBtn.setBounds(1040, 12, 44, 34); redoBtn.setBounds(1088, 12, 44, 34);
+    ptnBtn.setBounds(350, 12, 116, 34); songBtn.setBounds(472, 12, 84, 34); smplBtn.setBounds(562, 12, 96, 34);
+    presetBtn.setBounds(12, 728, 98, 28); savePresetBtn.setBounds(114, 728, 98, 28); bakeBtn.setBounds(1060, 108, 130, 28);
+    if (arrange) arrange->setBounds(230, 62, ArrangePanel::PW, ArrangePanel::PH);
     fillBtn.setBounds(940, 12, 90, 34); swing.setBounds(840, 2, 90, 54);
     loadBtn.setBounds(12, 690, 98, 34); kitBtn.setBounds(114, 690, 98, 34);
     for (int i = 0; i < 8; ++i) knobs[i].setBounds(230 + (i % 4) * 240, 142 + (i / 4) * 128, 234, 124);
@@ -546,7 +582,13 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
     auto& e = ed; auto& pr = e.proc;
     g.fillAll(pal::bg);
     g.setColour(pal::accent); g.setFont(juce::FontOptions(30.0f, juce::Font::bold)); g.drawText("DIGIVERT", 14, 10, 220, 40, juce::Justification::centredLeft);
-    g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("stage 4 build", 196, 22, 140, 20, juce::Justification::centredLeft);
+    g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("stage 5 build", 196, 22, 140, 20, juce::Justification::centredLeft);
+    {   // what's playing: pattern / chain / song position
+        juce::String ms; const int md = pr.mode();
+        if (md == DigivertProcessor::MODE_SONG) { const int r = pr.songRow(); ms = "SONG " + juce::String(pr.curSong + 1) + (pr.engine.songEnded.load() ? "  END" : r >= 0 ? "  ROW " + juce::String(r + 1) + "/" + juce::String((int)pr.songs[pr.curSong].rows.size()) : juce::String()); }
+        else if (md == DigivertProcessor::MODE_CHAIN) ms = "CHAIN (" + juce::String((int)pr.chain.size()) + ")";
+        else { const int c = pr.cuedSlot(); ms = c >= 0 ? "NEXT " + DigivertProcessor::patName(c) : juce::String(); }
+        g.setColour(md == DigivertProcessor::MODE_PATTERN ? pal::lock : pal::play); g.setFont(juce::FontOptions(14.0f, juce::Font::bold)); g.drawText(ms, 664, 12, 172, 34, juce::Justification::centredLeft); }
     // tracks
     for (int t = 0; t < NUM_TRACKS; ++t) {
         auto r = e.trackRect(t).toFloat(); const bool on = t == e.track;
@@ -556,7 +598,10 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
         g.drawText(kTrackNames[t], r.reduced(8, 0).toNearestInt(), juce::Justification::centredLeft);
         g.setFont(juce::FontOptions(12.0f)); g.setColour(on ? pal::bg : pal::dim);
         juce::String sub = t < 8 ? pr.sampleName(t) : t < 12 ? juce::String(kFx[(int)pr.getParam(t, FX1T)].name) : t < 15 ? juce::String(kFx[(int)pr.getParam(t, FX1T)].name) : juce::String("main FX + out");
-        g.drawFittedText(sub, r.reduced(8, 0).withTrimmedLeft(72).toNearestInt(), juce::Justification::centredRight, 1);
+        g.drawFittedText(sub, r.reduced(8, 0).withTrimmedLeft(72).withTrimmedRight(26).toNearestInt(), juce::Justification::centredRight, 1);
+        { const auto mr = e.muteRect(t).toFloat(); const bool mu = pr.isMuted(t);
+          g.setColour(mu ? pal::note : (on ? pal::bg.withAlpha(0.35f) : pal::panel2)); g.fillRoundedRectangle(mr, 4);
+          g.setColour(mu ? pal::text : (on ? pal::bg : pal::dim)); g.setFont(juce::FontOptions(12.0f, juce::Font::bold)); g.drawText("M", mr.toNearestInt(), juce::Justification::centred); }
         if (pr.playStep[t].load() >= 0 && !pr.uiPat.t[t].steps[pr.playStep[t].load()].empty()) { g.setColour(pal::play); g.fillEllipse(r.getRight() - 6, r.getY() + 4, 4, 4); }
     }
     // page tabs
@@ -632,7 +677,7 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
     // step editor title
     if (e.stepSel >= 0) { g.setColour(pal::sel); g.setFont(juce::FontOptions(14.0f, juce::Font::bold));
         g.drawText("STEP " + juce::String(e.stepSel + 1) + " selected: the knobs above now set LOCKS for this step", 230, 402, 900, 18, juce::Justification::centredLeft); }
-    else if (e.pulseSlot() < 0) { g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("Right-click a step to select it and lock settings for that step.", 230, 402, 900, 18, juce::Justification::centredLeft); }
+    else if (e.pulseSlot() < 0 && !e.arpEditorVisible()) { g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("Right-click a step to select it and lock settings for that step.", 230, 402, 900, 18, juce::Justification::centredLeft); }
     // sequencer header
     const auto& ts = pr.uiPat.t[e.track];
     g.setColour(pal::text); g.setFont(juce::FontOptions(15.0f, juce::Font::bold));
@@ -641,10 +686,17 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
     for (int i = 0; i < pages; ++i) { auto r = e.seqPageRect(i).toFloat(); g.setColour(i == e.seqPage ? pal::accent : pal::panel); g.fillRoundedRectangle(r, 4);
         g.setColour(i == e.seqPage ? pal::bg : pal::dim); g.setFont(juce::FontOptions(12.0f, juce::Font::bold)); g.drawText(juce::String(i + 1), r.toNearestInt(), juce::Justification::centred); }
     const int ps = pr.playStep[e.track].load();
+    const bool eucOn = !e.subMode() || e.subSel < 0 ? pr.getParam(e.track, EUC) >= 0.5f : false;
+    auto eucGen = [&](int j) {   // the same rule the engine uses
+        const int L = std::max<int>(1, ts.length), jj = (((j - (int)pr.getParam(e.track, TRO)) % L) + L) % L, op = (int)pr.getParam(e.track, EOP);
+        const bool a = eucHit(jj, (int)pr.getParam(e.track, PL1), L, (int)pr.getParam(e.track, RO1)), b = eucHit(jj, (int)pr.getParam(e.track, PL2), L, (int)pr.getParam(e.track, RO2));
+        return op == 0 ? (a || b) : op == 1 ? (a != b) : op == 2 ? (a && b) : (a && !b); };
+    if (eucOn && !e.subMode()) { g.setColour(pal::sel); g.setFont(juce::FontOptions(13.0f, juce::Font::bold)); g.drawText("EUCLIDEAN", 900, 600, 120, 28, juce::Justification::centredLeft); }
     for (int s = 0; s < 16; ++s) {
         const int idx = e.seqPage * 16 + s; auto r = e.stepRect(s).toFloat();
         const bool inRange = idx < ts.length; const auto& st = e.laneSteps()[std::min(idx, MAX_STEPS - 1)];
         juce::Colour c = !inRange ? pal::bg.brighter(0.04f) : st.kind == 1 ? pal::note : st.kind == 2 ? pal::lock : pal::panel;
+        if (eucOn && !e.subMode() && inRange) c = eucGen(idx) ? pal::sel : pal::panel.withAlpha(st.empty() ? 1.0f : 0.6f);
         g.setColour(c); g.fillRoundedRectangle(r, 6);
         if (idx == e.stepSel) { g.setColour(pal::sel); g.drawRoundedRectangle(r.reduced(1), 6, 3); }
         if (idx == ps) { g.setColour(pal::play); g.drawRoundedRectangle(r.reduced(4), 5, 2); }
@@ -652,6 +704,22 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
         if (inRange && (st.cond || st.rtrg || st.micro)) { g.setColour(pal::bg.withAlpha(0.8f)); g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
             g.drawText(juce::String(st.cond ? "C" : "") + (st.rtrg ? "R" : "") + (st.micro ? "u" : ""), r.reduced(4).toNearestInt(), juce::Justification::bottomLeft); }
         g.setColour(s % 4 == 0 ? pal::text : pal::dim); g.setFont(juce::FontOptions(11.0f)); g.drawText(juce::String(idx + 1), r.translated(0, 66).withHeight(14).toNearestInt(), juce::Justification::centred);
+    }
+    if (e.arpEditorVisible()) {
+        const int alen = juce::jlimit(1, 16, (int)e.proc.getParam(e.track, ALEN)), mutes = (int)e.proc.getParam(e.track, AMSK);
+        g.setColour(pal::dim); g.setFont(juce::FontOptions(13.0f));
+        g.drawText("ARP STEPS: drag a step up or down to transpose the note it plays (semitones), right-click to mute it, double-click to reset. A.LEN sets how many are used.", 230, 404, 958, 18, juce::Justification::centredLeft);
+        for (int i = 0; i < 16; ++i) {
+            const auto r = e.arpRect(i).toFloat(); const bool in = i < alen, mu = (mutes >> i) & 1;
+            g.setColour(pal::panel2.withAlpha(in ? 1.0f : 0.4f)); g.fillRoundedRectangle(r, 5);
+            const float cy = r.getCentreY(), ofs = e.proc.getParam(e.track, AO1 + i), h = (r.getHeight() / 2 - 8) * std::fabs(ofs) / 24.0f;
+            g.setColour(pal::dim.withAlpha(0.5f)); g.fillRect(r.getX() + 4, cy, r.getWidth() - 8, 1.0f);
+            if (!mu && std::fabs(ofs) > 0.5f) { g.setColour(pal::accent.withAlpha(in ? 1.0f : 0.35f)); g.fillRoundedRectangle(r.getX() + 6, ofs > 0 ? cy - h : cy, r.getWidth() - 12, std::max(2.0f, h), 3); }
+            if (mu) { g.setColour(pal::note.withAlpha(in ? 0.9f : 0.4f)); g.drawLine(r.getX() + 10, r.getY() + 20, r.getRight() - 10, r.getBottom() - 20, 2.5f); g.drawLine(r.getRight() - 10, r.getY() + 20, r.getX() + 10, r.getBottom() - 20, 2.5f); }
+            g.setColour(in ? pal::text : pal::dim); g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
+            g.drawText(juce::String(i + 1), r.toNearestInt().removeFromTop(16), juce::Justification::centred);
+            g.drawText(mu ? juce::String("OFF") : (ofs > 0.5f ? "+" : "") + juce::String((int)std::lround(ofs)), r.toNearestInt().removeFromBottom(16), juce::Justification::centred);
+        }
     }
     if (const int sl = e.pulseSlot(); sl >= 0) {
         const uint8_t* pg = e.proc.uiPat.t[e.track].pulse[sl]; const int len = juce::jlimit(1, 16, (int)e.proc.getParam(e.track, (sl ? F2A : F1A) + 6));
@@ -672,7 +740,12 @@ void DigivertEditor::Content::mouseDown(const juce::MouseEvent& ev) {
     if (ev.eventComponent != this) return;
     auto& e = ed; const auto p = ev.getPosition();
     e.proc.noteUserActivity();
+    for (int t = 0; t < NUM_TRACKS; ++t) if (e.muteRect(t).contains(p)) { e.proc.toggleMute(t); repaint(); return; }
     for (int t = 0; t < NUM_TRACKS; ++t) if (e.trackRect(t).contains(p)) { e.selectTrack(t); return; }
+    if (e.arpEditorVisible()) for (int i = 0; i < 16; ++i) if (e.arpRect(i).contains(p)) {
+        if (ev.mods.isPopupMenu()) { const int m = (int)e.proc.getParam(e.track, AMSK) ^ (1 << i); e.proc.setParam(e.track, AMSK, (float)m); }
+        else { e.arpDrag = i; mouseDrag(ev); }
+        repaint(); return; }
     if (e.waveVisible() && e.machine() == M_SLICE && e.waveRect().contains(p)) {
         auto& ss = e.proc.uiPat.slices[e.track]; const auto wr = e.waveRect().reduced(8);
         const float f = juce::jlimit(0.0f, 1.0f, (float)(ev.position.x - wr.getX()) / (float)wr.getWidth());
@@ -696,7 +769,7 @@ void DigivertEditor::Content::mouseDown(const juce::MouseEvent& ev) {
     for (int i = 0; i < pages; ++i) if (e.seqPageRect(i).contains(p)) { e.seqPage = i; repaint(); return; }
     for (int s = 0; s < 16; ++s) if (e.stepRect(s).contains(p)) { e.stepClicked(e.seqPage * 16 + s, ev); return; }
 }
-void DigivertEditor::Content::mouseUp(const juce::MouseEvent&) { if (ed.dragSlice >= 0) { ed.dragSlice = -1; ed.proc.patternChanged(); } if (ed.pgDrag >= 0) { ed.pgDrag = -1; ed.proc.patternChanged(); } }
+void DigivertEditor::Content::mouseUp(const juce::MouseEvent&) { ed.arpDrag = -1; if (ed.dragSlice >= 0) { ed.dragSlice = -1; ed.proc.patternChanged(); } if (ed.pgDrag >= 0) { ed.pgDrag = -1; ed.proc.patternChanged(); } }
 
 void DigivertEditor::Content::mouseMove(const juce::MouseEvent& ev) {
     auto& e = ed; const bool onWave = e.waveVisible() && e.waveRect().contains(ev.getPosition());
@@ -710,6 +783,9 @@ void DigivertEditor::Content::mouseMove(const juce::MouseEvent& ev) {
 
 void DigivertEditor::Content::mouseDrag(const juce::MouseEvent& ev) {
     auto& e = ed;
+    if (e.arpDrag >= 0) { const auto r = e.arpRect(e.arpDrag);
+        const float f = juce::jlimit(-1.0f, 1.0f, (float)(r.getCentreY() - ev.getPosition().y) / (float)(r.getHeight() / 2 - 8));
+        e.proc.setParam(e.track, AO1 + e.arpDrag, (float)std::lround(f * 24.0f)); e.proc.noteUserActivity(); repaint(); return; }
     if (e.pgDrag >= 0) { const int sl = e.pulseSlot(); if (sl < 0) return;
         const auto r = e.pulseRect(e.pgDrag); const float f = juce::jlimit(0.0f, 1.0f, (float)(r.getBottom() - 3 - ev.getPosition().y) / (float)(r.getHeight() - 6));
         e.proc.uiPat.t[e.track].pulse[sl][e.pgDrag] = (uint8_t)juce::jlimit(1, 127, (int)std::lround(f * 127.0f)); e.proc.patternChanged(); repaint(); return; }
@@ -728,7 +804,8 @@ void DigivertEditor::Content::mouseDrag(const juce::MouseEvent& ev) {
 }
 
 void DigivertEditor::Content::mouseDoubleClick(const juce::MouseEvent& ev) {
-    auto& e = ed; if (!e.waveVisible() || e.machine() != M_SLICE || !e.waveRect().contains(ev.getPosition())) return;
+    auto& e = ed;
+    if (e.arpEditorVisible()) for (int i = 0; i < 16; ++i) if (e.arpRect(i).contains(ev.getPosition())) { e.proc.setParam(e.track, AO1 + i, 0); repaint(); return; } if (!e.waveVisible() || e.machine() != M_SLICE || !e.waveRect().contains(ev.getPosition())) return;
     auto& ss = e.proc.uiPat.slices[e.track]; const auto wr = e.waveRect().reduced(8);
     const float f = juce::jlimit(0.0f, 1.0f, (float)(ev.position.x - wr.getX()) / (float)wr.getWidth());
     if (ss.n == 0) { ss.n = 1; ss.st[0] = 0; ss.en[0] = 1; ss.lp[0] = 0; }
@@ -742,6 +819,7 @@ void DigivertEditor::stepClicked(int s, const juce::MouseEvent& ev) {
     auto& ts = proc.uiPat.t[track]; if (s >= ts.length) return;
     auto& st = laneSteps()[s];
     if (ev.mods.isPopupMenu()) { selectStep(s); return; }
+    if (!subMode() && proc.getParam(track, EUC) >= 0.5f) { selectStep(stepSel == s ? -1 : s); return; }   // Euclidean mode: trigs come from the generators; click selects a step for locks
     if (ev.mods.isCommandDown() || ev.mods.isCtrlDown()) st.kind = st.kind == 2 ? 0 : 2;
     else { if (st.kind == 1) { st = Step(); if (stepSel == s) stepSel = -1; } else st.kind = 1; }
     if (st.kind == 0) st = Step();
@@ -809,6 +887,66 @@ bool DigivertEditor::keyPressed(const juce::KeyPress& k) {
 
 void DigivertEditor::timerCallback() {
     undoBtn.setEnabled(proc.canUndo()); redoBtn.setEnabled(proc.canRedo());
+    {   const juce::String pt = "PTN " + DigivertProcessor::patName(proc.activeSlot()); if (ptnBtn.getButtonText() != pt) { ptnBtn.setButtonText(pt); refreshKnobs(); content.repaint(); }
+        const int pv = panelView();
+        ptnBtn.setColour(juce::TextButton::buttonColourId, pv == 0 ? pal::accent.withAlpha(0.8f) : pal::panel2);
+        songBtn.setColour(juce::TextButton::buttonColourId, pv == 1 ? pal::accent.withAlpha(0.8f) : proc.mode() == DigivertProcessor::MODE_SONG ? pal::play.withAlpha(0.5f) : pal::panel2);
+        smplBtn.setColour(juce::TextButton::buttonColourId, pv == 2 ? pal::accent.withAlpha(0.8f) : pal::panel2);
+        presetBtn.setEnabled(track < 8); savePresetBtn.setEnabled(track < 8);
+        bakeBtn.setVisible(pv < 0 && eucPageVisible() && proc.getParam(track, EUC) >= 0.5f);
+        content.repaint(330, 0, 520, 60); }
     content.repaint(0, 60, 220, 620);
     content.repaint(220, 630, 980, 90);
+}
+
+// ---------------- stage 5 ----------------
+int DigivertEditor::panelView() const { return arrange && arrange->isVisible() ? arrange->view() : -1; }
+void DigivertEditor::showPanel(int v) {
+    if (!arrange) return;
+    if (v < 0) { arrange->setVisible(false); refreshKnobs(); content.repaint(); return; }
+    arrange->setView(v); arrange->setVisible(true); arrange->toFront(false); content.repaint();
+}
+void DigivertEditor::bakeEuclid() {
+    if (subMode()) return;
+    auto& ts = proc.uiPat.t[track]; const int L = std::max<int>(1, ts.length);
+    const int p1 = (int)proc.getParam(track, PL1), p2 = (int)proc.getParam(track, PL2), r1 = (int)proc.getParam(track, RO1), r2 = (int)proc.getParam(track, RO2), tro = (int)proc.getParam(track, TRO), op = (int)proc.getParam(track, EOP);
+    for (int j = 0; j < L; ++j) {
+        const int jj = (((j - tro) % L) + L) % L; const bool a = eucHit(jj, p1, L, r1), b = eucHit(jj, p2, L, r2);
+        const bool on = op == 0 ? (a || b) : op == 1 ? (a != b) : op == 2 ? (a && b) : (a && !b);
+        auto& st = ts.steps[j];
+        if (on) st.kind = 1; else if (st.kind == 1 || st.nLocks == 0) st = Step(); else st.kind = 2;   // generated = note trig; others keep only their locks
+    }
+    proc.setParam(track, EUC, 0); proc.patternChanged(); proc.noteUserActivity(); refreshKnobs(); content.repaint();
+}
+void DigivertEditor::presetMenu() {
+    if (track >= 8) return;
+    juce::PopupMenu menu; std::map<juce::String, juce::PopupMenu> cats; std::vector<juce::String> order;
+    const auto& fp = DigivertProcessor::factoryPresets();
+    for (int i = 0; i < (int)fp.size(); ++i) { const juce::String c = fp[(size_t)i].cat; if (!cats.count(c)) order.push_back(c); cats[c].addItem(1 + i, fp[(size_t)i].name); }
+    menu.addSectionHeader("FACTORY"); for (auto& c : order) menu.addSubMenu(c, cats[c]);
+    // user presets: Documents/Digivert/Presets/<style>/<name>.dvpreset
+    std::vector<juce::File> files; const auto root = DigivertProcessor::presetRoot();
+    auto dirs = root.findChildFiles(juce::File::findDirectories, false); std::sort(dirs.begin(), dirs.end());
+    juce::PopupMenu user; int uid = 1000;
+    for (auto& d : dirs) { juce::PopupMenu sm; auto fs = d.findChildFiles(juce::File::findFiles, false, "*.dvpreset"); std::sort(fs.begin(), fs.end());
+        for (auto& f : fs) { files.push_back(f); sm.addItem(uid++, f.getFileNameWithoutExtension()); }
+        if (sm.getNumItems() > 0) user.addSubMenu(d.getFileName(), sm); }
+    { auto fs = root.findChildFiles(juce::File::findFiles, false, "*.dvpreset"); std::sort(fs.begin(), fs.end()); for (auto& f : fs) { files.push_back(f); user.addItem(uid++, f.getFileNameWithoutExtension()); } }
+    menu.addSectionHeader("YOUR PRESETS");
+    if (user.getNumItems() > 0) for (juce::PopupMenu::MenuItemIterator it(user); it.next();) menu.addItem(it.getItem()); else menu.addItem(999, "(none yet: use SAVE)", false);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&presetBtn),
+        [safe = juce::Component::SafePointer<DigivertEditor>(this), files](int r) {
+            if (!safe || r <= 0) return; auto& e = *safe;
+            if (r < 1000) e.proc.loadFactoryPreset(e.track, r - 1); else if (r - 1000 < (int)files.size()) e.proc.loadPreset(e.track, files[(size_t)(r - 1000)]);
+            e.refreshKnobs(); e.content.repaint(); });
+}
+void DigivertEditor::savePresetDialog() {
+    if (track >= 8) return;
+    const auto root = DigivertProcessor::presetRoot(); root.getChildFile("My Sounds").createDirectory();
+    chooser = std::make_unique<juce::FileChooser>("Save preset (pick or make a style folder)", root.getChildFile("My Sounds").getChildFile("New Sound.dvpreset"), "*.dvpreset");
+    chooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+        [safe = juce::Component::SafePointer<DigivertEditor>(this)](const juce::FileChooser& fc) {
+            if (!safe) return; auto f = fc.getResult(); if (f == juce::File()) return;
+            if (!f.hasFileExtension("dvpreset")) f = f.withFileExtension("dvpreset");
+            safe->proc.savePreset(safe->track, f); });
 }

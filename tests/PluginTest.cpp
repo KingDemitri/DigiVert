@@ -1,6 +1,7 @@
 // Headless test: drives the real processor + editor without a DAW.
 #include "../source/PluginProcessor.h"
 #include "../source/PluginEditor.h"
+#include "../source/ArrangePanel.h"
 #include <cstdio>
 #include <thread>
 #if JUCE_LINUX
@@ -53,7 +54,7 @@ static double peakFreq(const AudioBuffer<float>& b, double sr, int a, int n) {
     return bestF;
 }
 static AudioBuffer<float> capture(DigivertProcessor& p, Head& h, double secs, MidiBuffer* first) {
-    const int block = 512; AudioBuffer<float> all(1, (int)(secs * 48000)); AudioBuffer<float> buf(p.getTotalNumOutputChannels(), block); int pos = 0;
+    const int block = 512; AudioBuffer<float> all(1, (int)(secs * 48000)); all.clear(); AudioBuffer<float> buf(p.getTotalNumOutputChannels(), block); int pos = 0;
     while (pos + block <= all.getNumSamples()) { MidiBuffer m; if (first && pos == 0) m = *first; buf.clear(); p.processBlock(buf, m); h.ppq += block * h.bpm / 60.0 / 48000;
         all.copyFrom(0, pos, buf, 0, 0, block); pos += block; }
     return all;
@@ -290,6 +291,19 @@ int main(int argc, char** argv) {
           mouse(*edp, {x0, 200}, {}); mouse(*edp, {x0, 200}, ModifierKeys::leftButtonModifier); mouse(*edp, {x0 + 20, 200}, ModifierKeys::leftButtonModifier); mouse(*edp, {x0 + 20, 200}, {});
           CHECK(p->uiPat.slices[0].st[4] > old + 0.01f && std::fabs(p->uiPat.slices[0].en[3] - p->uiPat.slices[0].st[4]) < 1e-6f, "dragging a slice marker moves it and the previous slice's end"); }
         shot("wave_slice_edit.png");
+        // stage 5 views
+        ed->showPanel(0); shot("panel_pattern.png"); ed->showPanel(1); shot("panel_song.png"); ed->showPanel(2); shot("panel_sampler.png"); ed->showPanel(-1);
+        ed->selectTrackPublic(0); ed->setPage(0, 1); p->setParam(0, dv::AO3, 7); p->setParam(0, dv::AMSK, 32); shot("trig_arp.png");
+        CHECK(ed->arpEditorVisible() && String(ed->subTitle(1)) == "ARP" && ed->knobParam(0) == dv::ARPM, "TRIG > ARP page with the arp step editor");
+        ed->setPage(0, 2); p->setParam(0, dv::EUC, 1); p->setParam(0, dv::PL1, 5); shot("trig_euclid.png");
+        CHECK(ed->eucPageVisible() && ed->knobParam(0) == dv::EUC, "TRIG > EUCLID page");
+        ed->bakeEuclid(); CHECK((int)p->getParam(0, dv::EUC) == 0 && p->uiPat.t[0].steps[0].kind == 1, "MAKE TRIGS turns the euclidean pattern into normal trigs");
+        ed->selectTrackPublic(9); ed->setPage(0, 1); CHECK(ed->numSub() == 2 && ed->knobParam(1) == dv::PL1, "bus tracks get the EUCLID page too");
+        ed->selectTrackPublic(0);
+        { ed->showPanel(0); auto* ap = ed->panel(); const auto pr = ap->padRect(4).toFloat();
+          click(*edp, {230.0f + pr.getCentreX(), 62.0f + pr.getCentreY()}); MessageManager::getInstance()->runDispatchLoopUntil(50);
+          CHECK(p->cuedSlot() == 4 || p->activeSlot() == 4, "a real click on pattern pad A05 picks it");
+          const auto mr = ed->muteRect(2).toFloat(); ed->showPanel(-1); const bool before = p->isMuted(2); click(*edp, mr.getCentre()); CHECK(p->isMuted(2) != before, "a click on M mutes the track"); click(*edp, mr.getCentre()); }
         // click storm with the audio thread running: every page, every machine, random clicks, drags and right-clicks
         {   std::atomic<bool> run{true}; Head h3; h3.playing = true;
             std::thread audio([&] { AudioBuffer<float> b(p->getTotalNumOutputChannels(), 256); while (run) { MidiBuffer m; p->processBlock(b, m); h3.ppq += 0.01; std::this_thread::sleep_for(std::chrono::milliseconds(1)); } });
@@ -301,6 +315,7 @@ int main(int argc, char** argv) {
                 for (int k = 0; k < 6; ++k) { const Point<float> pt((float)r.nextInt(DigivertEditor::W), (float)r.nextInt(DigivertEditor::H));
                     if (pt.y < 60 && pt.x > 1000) continue;                // skip undo/redo/help (tested elsewhere)
                     if (Rectangle<float>(12, 690, 200, 34).contains(pt)) continue;   // LOAD (opens an OS file dialog)
+                    if (Rectangle<float>(114, 728, 98, 28).contains(pt)) continue;   // SAVE preset (OS file dialog)
                     if (Rectangle<float>(230, 352, 200, 36).contains(pt) && pg == 1 && sb == 1) continue; // LOAD INSTRUMENT
                     if (Rectangle<float>(230, 352, 960, 36).contains(pt) && pg == 1 && sb == 2) continue; // LOAD TABLE / MAKE FROM SAMPLE
                     const int kind = r.nextInt(3);
@@ -308,11 +323,127 @@ int main(int argc, char** argv) {
                     else { mouse(*edp, pt, {}); mouse(*edp, pt, ModifierKeys::leftButtonModifier); mouse(*edp, pt.translated(0, -30), ModifierKeys::leftButtonModifier); mouse(*edp, pt.translated(0, -30), {}); }
                     ++clicks; PopupMenu::dismissAllActiveMenus(); }
                 MessageManager::getInstance()->runDispatchLoopUntil(2);
+                ed->showPanel(-1);
             }
+            // the stage 5 panels: random clicks on each view while audio runs
+            for (int v = 0; v < 3; ++v) { ed->showPanel(v);
+                for (int k = 0; k < 150; ++k) { const Point<float> pt(230.0f + (float)r.nextInt(960), 62.0f + (float)r.nextInt(696));
+                    if (v == 2 && pt.y > 62 + 130 && pt.y < 62 + 180) continue;   // START / TEST NOTE (fine, but slow to run out)
+                    if (r.nextBool()) click(*edp, pt); else click(*edp, pt, true);
+                    ++clicks; PopupMenu::dismissAllActiveMenus(); MessageManager::getInstance()->runDispatchLoopUntil(1); } }
+            ed->showPanel(-1);
             run = false; audio.join(); p->setPlayHead(&h2);
             std::printf("  click storm: %d clicks\n", clicks); CHECK(clicks > 1000, "click storm across every page with audio running survived"); }
         edp.reset();
         dir.deleteRecursively();
+    }
+
+    // ---- stage 5: patterns with their own kits, chains, songs, mutes, presets, Auto Sampler
+    {
+        Head hs; hs.playing = false;
+        auto pumpP = [&](DigivertProcessor& pp, int blocks = 4) { AudioBuffer<float> b(std::max(2, std::max(pp.getTotalNumInputChannels(), pp.getTotalNumOutputChannels())), 512);
+            for (int i = 0; i < blocks; ++i) { MidiBuffer m; b.clear(); pp.processBlock(b, m); } MessageManager::getInstance()->runDispatchLoopUntil(130); };
+        auto p = std::make_unique<DigivertProcessor>(); p->setPlayHead(&hs); p->prepareToPlay(48000, 512); pumpP(*p);
+        p->setParam(0, dv::TUNE, 5); p->uiPat.t[0].steps[1].kind = 1; p->patternChanged(); pumpP(*p);
+        p->selectPattern(1); pumpP(*p);
+        CHECK(p->activeSlot() == 1, "picking A02 while stopped switches to it");
+        CHECK(std::fabs(p->getParam(0, dv::TUNE) - 5) < 1e-4f && p->uiPat.t[0].steps[1].empty(), "an empty pattern starts with the sounds you came from and no trigs");
+        p->setParam(0, dv::TUNE, -3); p->uiPat.t[2].steps[5].kind = 1; p->patternChanged(); pumpP(*p);
+        p->selectPattern(0); pumpP(*p);
+        CHECK(p->activeSlot() == 0 && std::fabs(p->getParam(0, dv::TUNE) - 5) < 1e-4f && p->uiPat.t[0].steps[1].kind == 1 && p->uiPat.t[2].steps[5].empty(), "going back to A01 brings back its own sound and trigs");
+        p->selectPattern(1); pumpP(*p);
+        CHECK(std::fabs(p->getParam(0, dv::TUNE) + 3) < 1e-4f && p->uiPat.t[2].steps[5].kind == 1, "A02 kept its own sound and trigs");
+        p->copyPattern(1); p->pastePattern(20); CHECK(p->slotUsed(20), "paste fills another pattern");
+        p->clearPattern(20, true); CHECK(!p->slotUsed(20), "clear whole pattern empties it");
+        p->memorizePattern(); p->setParam(0, dv::TUNE, 9); p->recallPattern(); CHECK(std::fabs(p->getParam(0, dv::TUNE) + 3) < 1e-4f, "RECALL brings back the memorized pattern");
+        // program change from FL picks a pattern
+        { MidiBuffer m; m.addEvent(MidiMessage::programChange(1, 0), 0); AudioBuffer<float> b(2, 512); p->processBlock(b, m); pumpP(*p); CHECK(p->activeSlot() == 0, "MIDI program change 0 picks A01"); }
+        p->selectPattern(1); pumpP(*p);
+        // chain, song, mutes, arp/euclid/chord settings: save and reopen
+        p->setChain({0, 1, 1}); p->songFromChain(); p->songs[0].rows[1].reps = 3; p->songs[0].loop = false; p->songChanged();
+        p->engine.globalMute.store(5); p->muteMode = 1; p->toggleMute(3);
+        p->setParam(4, dv::ARPM, 2); p->setParam(5, dv::EUC, 1); p->uiPat.hdr.chordOn = 1; p->uiPat.hdr.scale = 6; p->patternChanged(); pumpP(*p);
+        MemoryBlock mb; p->getStateInformation(mb);
+        auto q = std::make_unique<DigivertProcessor>(); q->setPlayHead(&hs); q->prepareToPlay(48000, 512); q->setStateInformation(mb.getData(), (int)mb.getSize()); pumpP(*q);
+        CHECK(q->activeSlot() == 1 && std::fabs(q->getParam(0, dv::TUNE) + 3) < 1e-4f, "the project reopens on the pattern it was on");
+        CHECK(q->slotUsed(0) && q->chain.size() == 3 && q->songs[0].rows.size() == 3 && q->songs[0].rows[1].reps == 3 && !q->songs[0].loop, "patterns, chain and songs round-trip");
+        CHECK(q->engine.globalMute.load() == 5 && (q->uiPat.hdr.mute & 8) && q->uiPat.hdr.chordOn == 1 && q->uiPat.hdr.scale == 6, "mutes and the chord/scale setup round-trip");
+        CHECK((int)q->getParam(4, dv::ARPM) == 2 && (int)q->getParam(5, dv::EUC) == 1, "arp and euclidean settings round-trip with the pattern");
+        q->selectPattern(0); pumpP(*q);
+        CHECK(std::fabs(q->getParam(0, dv::TUNE) - 5) < 1e-4f && q->uiPat.t[0].steps[1].kind == 1 && (int)q->getParam(4, dv::ARPM) == 0, "the other pattern reopens with its own sound and trigs");
+        // song mode plays through the plugin, following the host position
+        q->setMode(DigivertProcessor::MODE_SONG); Head hp; hp.playing = true; q->setPlayHead(&hp);
+        { bool fin = true; render(*q, hp, 2.5, 512, nullptr, &fin); MessageManager::getInstance()->runDispatchLoopUntil(150); CHECK(fin, "song mode plays finite audio");
+          CHECK(q->songRow() == 1 && q->activeSlot() == 1, "at 2.5 s (step 20) the song is on row 2 (A02)"); }
+        q->setPlayHead(&hs); q->setMode(DigivertProcessor::MODE_PATTERN); pumpP(*q);
+        // undo across a pattern change
+        q->noteUserActivity(); MessageManager::getInstance()->runDispatchLoopUntil(300);
+        q->setParam(1, dv::TUNE, 11); q->noteUserActivity(); MessageManager::getInstance()->runDispatchLoopUntil(400);
+        q->undo(); CHECK(std::fabs(q->getParam(1, dv::TUNE)) < 1e-4f, "undo works with several patterns");
+
+        // ---- presets: every factory sound loads and is in a sensible level range; save/load round trip
+        const auto& fp = DigivertProcessor::factoryPresets(); std::vector<double> lv;
+        for (int i = 0; i < (int)fp.size(); ++i) {
+            auto r = std::make_unique<DigivertProcessor>(); r->setPlayHead(&hs); r->prepareToPlay(48000, 512);
+            for (int t = 0; t < 16; ++t) if (auto* lp = r->apvts.getParameter("lev" + String(t + 1))) lp->setValueNotifyingHost(t == 6 || t >= 8 ? lp->getDefaultValue() : 0.0f);
+            r->loadFactoryPreset(6, i);
+            const int note = (int)r->getParam(6, dv::NOTE);
+            MidiBuffer m; m.addEvent(MidiMessage::noteOn(7, note, 0.8f), 0); if (r->getParam(6, dv::ARPM) > 0) { m.addEvent(MidiMessage::noteOn(7, note + 7, 0.8f), 0); m.addEvent(MidiMessage::noteOn(7, note + 12, 0.8f), 0); }
+            auto cap = capture(*r, hs, 1.2, &m);
+            // loudness = the loudest 50 ms (fair to drums, plucks and pads alike)
+            double best = 0; const int w = 2400; for (int k = 0; k + w <= cap.getNumSamples(); k += 600) { double ss = 0; for (int j = 0; j < w; ++j) ss += (double)cap.getSample(0, k + j) * cap.getSample(0, k + j); best = std::max(best, ss / w); }
+            const double db = 10 * std::log10(best + 1e-12); lv.push_back(db);
+            std::printf("  preset %-6s %-16s %6.1f dB (loudest 50 ms)  vol %.0f slev %.0f\n", fp[(size_t)i].cat, fp[(size_t)i].name, db, r->getParam(6, dv::VOL), r->getParam(6, dv::SLEV));
+        }
+        { double mn = 1e9, mx = -1e9, hats = 0; for (size_t i = 0; i < lv.size(); ++i) { if (String(fp[i].name).startsWith("Hat")) { hats = std::min(hats, lv[i]); continue; } mn = std::min(mn, lv[i]); mx = std::max(mx, lv[i]); }
+          std::printf("  preset level spread %.1f dB (hats down to %.1f)\n", mx - mn, hats);
+          CHECK(mn > -30 && mx < -3 && mx - mn < 4.5 && hats > -26, "every factory sound plays, within 4.5 dB of the others (hats a little lower)"); }
+        {   auto r = std::make_unique<DigivertProcessor>(); r->prepareToPlay(48000, 512);
+            r->loadFactoryPreset(3, 18);   // Trance Arp
+            r->setParam(3, dv::FREQ, 33); r->setParam(3, dv::AO5, -7);
+            const File pf = File::getSpecialLocation(File::tempDirectory).getChildFile("dv_preset_test").getChildFile("Leads").getChildFile("My Arp.dvpreset");
+            CHECK(r->savePreset(3, pf) && pf.existsAsFile(), "save preset writes a file");
+            auto r2 = std::make_unique<DigivertProcessor>(); r2->prepareToPlay(48000, 512);
+            CHECK(r2->loadPreset(5, pf), "load preset");
+            bool same = true; for (int k = 0; k < dv::NUM_P; ++k) if (k != dv::LEVEL && k != dv::SLOT && k != dv::WT1 && k != dv::WT2 && std::fabs(r->getParam(3, k) - r2->getParam(5, k)) > 1e-4f) same = false;
+            CHECK(same && r2->wtName((int)r2->getParam(5, dv::WT1)) == "Basic Shapes" && r2->trackPresetName[5] == "Leads / My Arp", "a preset restores the sound, its wavetable and its name on another track");
+            pf.getParentDirectory().getParentDirectory().deleteRecursively(); }
+
+        // ---- Auto Sampler: loop Digivert's MIDI out through a test synth back into its input
+        {   auto s = std::make_unique<DigivertProcessor>();
+            auto L = s->getBusesLayout(); L.inputBuses.getReference(0) = AudioChannelSet::stereo(); CHECK(s->setBusesLayout(L), "the Auto Sampler input can be turned on");
+            s->setPlayHead(&hs); s->prepareToPlay(48000, 512);
+            CHECK(s->hasSamplerInput(), "input bus enabled");
+            int held = -1; double ph = 0; float env = 0; std::vector<std::pair<int, int>> pending;   // the synth hears notes one block late (= 512 samples latency)
+            auto runAs = [&](int maxBlocks) {
+                AudioBuffer<float> b(std::max(s->getTotalNumInputChannels(), s->getTotalNumOutputChannels()), 512);
+                for (int blk = 0; blk < maxBlocks; ++blk) {
+                    b.clear();
+                    for (auto& ev : pending) held = ev.first ? ev.second : (held == ev.second ? -1 : held); pending.clear();
+                    for (int i = 0; i < 512; ++i) { const float target = held >= 0 ? 0.4f : 0.0f; env += (target - env) * (held >= 0 ? 0.05f : 0.002f);
+                        ph += 440.0 * std::pow(2.0, ((held >= 0 ? held : 69) - 69) / 12.0) / 48000.0; const float x = (float)std::sin(2 * MathConstants<double>::pi * ph) * env; b.setSample(0, i, x); b.setSample(1, i, x); }
+                    MidiBuffer m; s->processBlock(b, m);
+                    for (const auto meta : m) { const auto msg = meta.getMessage(); if (msg.isNoteOn()) pending.push_back({1, msg.getNoteNumber()}); else if (msg.isNoteOff()) pending.push_back({0, msg.getNoteNumber()}); }
+                    if (blk % 20 == 0) MessageManager::getInstance()->runDispatchLoopUntil(5);
+                    if (s->asState.load() == DigivertProcessor::AS_IDLE && blk > 2) return true;
+                }
+                return false; };
+            s->as.lenSec = 0.3f; s->as.lo = 48; s->as.hi = 60; s->as.every = 6; s->as.vels = 2; s->as.name = "DV Test Sampler";
+            CHECK(s->asStart(true, 2), "TEST NOTE starts");
+            for (int k = 0; k < 40 && s->asState.load() != DigivertProcessor::AS_IDLE; ++k) { runAs(20); MessageManager::getInstance()->runDispatchLoopUntil(60); }
+            std::printf("  auto sampler test: %s\n", s->asStatus.toRawUTF8());
+            CHECK(std::fabs(s->as.latMs - 320.0f / 48.0f) < 0.1f && s->as.relSec > 0.05f && s->as.relSec < 1.5f, "TEST NOTE measures the latency and the release");
+            CHECK(s->asStart(false, 2), "START begins sampling");
+            for (int k = 0; k < 200 && s->asState.load() != DigivertProcessor::AS_IDLE; ++k) { runAs(20); MessageManager::getInstance()->runDispatchLoopUntil(60); }
+            std::printf("  auto sampler: %s\n", s->asStatus.toRawUTF8());
+            const auto spec = s->instSpec(2);
+            CHECK((int)s->getParam(2, dv::MACH) == dv::M_MULTI && spec.zones.size() == 3 && spec.zones[0].layers.size() == 2, "the sampled notes become a Multi Player instrument (3 notes x 2 velocity layers)");
+            { head.playing = false; MidiBuffer m; m.addEvent(MidiMessage::noteOn(3, 54, 0.9f), 0); s->setPlayHead(&hs);
+              auto c = capture(*s, hs, 0.4, &m); const double f = peakFreq(c, 48000, 4800, 9600); std::printf("  sampled F#3 plays at %.0f Hz\n", f);
+              CHECK(std::fabs(f - 185.0) < 5, "the sampled instrument plays back at the right pitch"); }
+            auto dirAs = File::getSpecialLocation(File::userDocumentsDirectory).getChildFile("Digivert").getChildFile("Auto Sampler").getChildFile("DV Test Sampler");
+            CHECK(dirAs.getChildFile("DV Test Sampler.sfz").existsAsFile() && dirAs.findChildFiles(File::findFiles, false, "*.wav").size() == 6, "WAVs and an SFZ are saved");
+            dirAs.deleteRecursively(); }
     }
     // every parameter has help text
     int missing = 0; for (int k = 0; k < dv::NUM_P; ++k) if ((k < dv::F1A || k > dv::F2H) && String(dv::kParams[k].help).isEmpty()) { std::printf("  no help: %s\n", dv::kParams[k].id); ++missing; }

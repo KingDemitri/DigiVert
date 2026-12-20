@@ -17,7 +17,7 @@ public:
     bool hasEditor() const override { return true; }
     const juce::String getName() const override { return "Digivert"; }
     bool acceptsMidi() const override { return true; }
-    bool producesMidi() const override { return false; }
+    bool producesMidi() const override { return true; }    // Auto Sampler plays the instrument it samples
     double getTailLengthSeconds() const override { return 8.0; }
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
@@ -61,6 +61,48 @@ public:
     float getSubParam(int t, int s, int p) const { return engine.subBase[t][s][p].load(); }
     void setSubParam(int t, int s, int p, float v) { engine.subBase[t][s][p].store(juce::jlimit(dv::kParams[p].lo, dv::kParams[p].hi, v)); }
     std::atomic<int> playStep[dv::NUM_TRACKS];       // for the UI playhead (-1 = stopped)
+
+    // ---- stage 5: banks of patterns (each = kit + sequence), chains, songs, mutes
+    enum Mode { MODE_PATTERN, MODE_CHAIN, MODE_SONG };
+    int activeSlot() const { return uiSlot; }
+    int cuedSlot() const { return engine.cue.load(); }
+    bool slotUsed(int s) const { const juce::ScopedLock l(stateLock); return s == uiSlot || (s >= 0 && s < dv::NUM_SLOTS && engine.slotOwn[s] != nullptr); }
+    void selectPattern(int s);                       // cue (playing) or switch (stopped), using the TRANSITION mode; leaves chain/song mode
+    void copyPattern(int s); void pastePattern(int s); void clearPattern(int s, bool wholeKit); bool hasClipboard() const { return clipboard != nullptr; }
+    void memorizePattern(); void recallPattern(); bool hasMemo() const { return memo[uiSlot] != nullptr; }
+    static juce::String patName(int s) { return juce::String::charToString((juce::juce_wchar)('A' + s / 16)) + juce::String(s % 16 + 1).paddedLeft('0', 2); }
+    int mode() const { return uiMode; }
+    void setMode(int m);
+    std::vector<int> chain;                          // up to 64 patterns
+    void setChain(const std::vector<int>& c) { { const juce::ScopedLock l(stateLock); chain = c; if (chain.size() > (size_t)dv::MAX_CHAIN) chain.resize(dv::MAX_CHAIN); } pushPlaylist(); }
+    juce::CriticalSection& getStateLock() const { return stateLock; }   // the editor takes it while it resizes song rows
+    struct SongData { std::vector<dv::SongRow> rows; bool loop = true; };
+    SongData songs[dv::NUM_SONGS]; int curSong = 0;
+    void songChanged() { pushPlaylist(); noteUserActivity(); }
+    void songFromChain();
+    int songRow() const { return engine.songRow.load(); }
+    int rowSteps(const dv::SongRow& r) const;        // the row's length (its own, or the pattern's CHANGE)
+    int muteMode = 0;                                // 0 GLOBAL, 1 PATTERN (what the M buttons change)
+    void toggleMute(int t);
+    bool isMuted(int t) const;
+    void setTransition(int m) { engine.transMode.store(juce::jlimit(0, 3, m)); }
+    // ---- presets (one track's sound: its knobs, machine, sample/instrument/wavetables, arpeggiator)
+    static juce::File presetRoot();
+    struct FactoryPreset { const char* cat; const char* name; };
+    static const std::vector<FactoryPreset>& factoryPresets();
+    void loadFactoryPreset(int track, int idx);
+    bool savePreset(int track, const juce::File& f);
+    bool loadPreset(int track, const juce::File& f);
+    juce::String trackPresetName[8];
+    // ---- Auto Sampler: plays notes to another instrument over MIDI out and records them back through the plugin's input
+    struct AutoSampler { int ch = 1, lo = 36, hi = 84, every = 3, vels = 1; float lenSec = 2.0f, relSec = 1.0f, latMs = 0.0f; juce::String name = "Sampled"; };
+    AutoSampler as;
+    enum AsState { AS_IDLE, AS_TEST, AS_RUN, AS_DONE, AS_FAIL };
+    std::atomic<int> asState{AS_IDLE}; std::atomic<float> asProgress{0};
+    juce::String asStatus;
+    bool asStart(bool test, int track);              // false = could not start (no input, too long)
+    void asCancel();
+    bool hasSamplerInput() const;
     float uiScale = 1.0f;
 
     // undo / redo (Tailform pattern)
@@ -70,7 +112,8 @@ public:
     juce::AudioProcessorValueTreeState apvts;
 private:
     static BusesProperties makeBuses() {
-        auto b = BusesProperties().withOutput("Main", juce::AudioChannelSet::stereo(), true);
+        auto b = BusesProperties().withOutput("Main", juce::AudioChannelSet::stereo(), true)
+                                  .withInput("Sampler In", juce::AudioChannelSet::stereo(), false);   // Auto Sampler input (off unless the host turns it on)
         for (int i = 2; i <= dv::NUM_OUTS; ++i) b = b.withOutput("Out " + juce::String(i), juce::AudioChannelSet::stereo(), false);
         return b;
     }
@@ -81,6 +124,28 @@ private:
     void captureIfChanged(bool force);
 
     juce::SpinLock patLock; bool patDirty = true;
+    // stage 5 internals
+    int uiSlot = 0; std::atomic<int> uiSlotA{0}; bool activeDirty = true; int uiMode = MODE_PATTERN; int tick = 0;
+    std::unique_ptr<dv::KitData> liveKit = std::make_unique<dv::KitData>(), tmpKit = std::make_unique<dv::KitData>();
+    std::unique_ptr<dv::Pattern> tmpPat = std::make_unique<dv::Pattern>();
+    std::shared_ptr<const dv::PatSlot> clipboard, memo[dv::NUM_SLOTS];
+    dv::PlayList uiPlay; bool playDirty = true;
+    void syncFromAudio();
+    void readLiveKit(dv::KitData&) const; void writeLiveKit(const dv::KitData&);
+    std::shared_ptr<const dv::PatSlot> makeSlot(const dv::KitData&, const dv::Pattern&) const;
+    std::shared_ptr<const dv::PatSlot> liveSlot();
+    void applySlotLive(const dv::PatSlot*, bool keepKitIfNull);
+    void pushPlaylist();
+    void writeKitPattern(juce::XmlElement& parent, const dv::KitData&, const dv::Pattern&) const;
+    void readKitPattern(const juce::XmlElement& parent, dv::KitData&, dv::Pattern&) const;
+    void defaultKit(dv::KitData&) const;
+    juce::String presetXml(int track);
+    bool applyPresetXml(int track, const juce::XmlElement&);
+    // auto sampler (audio thread reads these while running)
+    struct Take { int note, vel; juce::int64 start, on, total; };
+    std::vector<Take> asTakes; std::vector<float> asRecL, asRecR; juce::int64 asPos = 0, asLen = 0; bool asTest = false; int asTrack = 0, asNextOn = 0, asNextOff = 0;
+    juce::AudioBuffer<float> inScratch;
+    void asFinish();
     mutable juce::CriticalSection stateLock;
     juce::String poolNames[dv::POOL], poolPaths[dv::POOL];
     juce::String wtNames[dv::WTPOOL], wtPaths[dv::WTPOOL];
@@ -96,6 +161,6 @@ private:
     std::vector<dv::Engine::MidiEv> midiScratch;
     std::shared_ptr<bool> alive = std::make_shared<bool>(true);
 
-    std::vector<juce::String> history; int historyPos = -1; juce::uint64 baseline = 0, pendingHash = 0; int steadyTicks = 0; bool userActivity = false;
+    std::vector<juce::MemoryBlock> history; int historyPos = -1; juce::uint64 baseline = 0, pendingHash = 0; int steadyTicks = 0; bool userActivity = false;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(DigivertProcessor)
 };

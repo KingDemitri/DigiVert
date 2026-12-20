@@ -3,7 +3,19 @@
 One plugin that works like a Digitakt II and a Tonverk together (own name and look; no Elektron samples, firmware or artwork).
 Feature map: https://claude.ai/artifact/RaDm9hCppWD5Z9fUdm2e2S
 
-## Stage 4 (this build): FX library, send chain, master
+## Stage 5 (this build): patterns, songs, arpeggiator, chords, Euclidean, Auto Sampler, presets
+- 8 banks x 16 patterns (PTN button). Each pattern keeps its own sounds (every knob of every track) and its own sequence, like the hardware; an empty pattern starts with the sounds you came from. Copy / paste / clear, MEMORIZE / RECALL snapshot, MIDI program change 0-127 picks A01-H16.
+- TRANSITION: SEQUENTIAL (at the end of the pattern's CHANGE length), DIRECT JUMP, DIRECT START, TEMP JUMP. Pattern CHANGE (AUTO = longest track) and RESET.
+- Chains (up to 64) and 16 songs of up to 256 rows (pattern, label, plays, length, row mutes, END loop/stop). Chains and songs follow FL's timeline, so bar 1 in FL is the start of row 1 and you can jump around. Row tempo isn't used (FL sets the tempo).
+- Mutes: M button per track; GLOBAL (every pattern) or PATTERN mode; songs can mute tracks per row.
+- Arpeggiator per audio track (TRIG > ARP): TRUE/UP/DOWN/CYCLE/RAND, speed 1/64-1 bar, octave range, note length, arp length with per-step offset and mute (step editor). Works on notes from FL and from the sequencer.
+- CHORD / SCALE per pattern: 36 scales, GUIDE off/light/snap/filter, CHORD mode with chord types (chromatic) or diatonic shapes. Applies to notes from FL and to step NOTE values.
+- Euclidean mode per track (TRIG > EUCLID, Digitakt II): PL1, PL2, OR/XOR/AND/SUB, rotations, track rotation; MAKE TRIGS turns it into normal trigs.
+- Track presets: PRESET loads factory sounds (drums, bass, lead, keys, pad, arp; level-matched within 1.7 dB, hats a little lower) or your own; SAVE writes Documents/Digivert/Presets/<style>/<name>.dvpreset.
+- Auto Sampler: plays notes over MIDI out to another instrument and records them back through Digivert's audio input (off unless the host turns it on), measures latency and release with a test note, writes WAVs + SFZ to Documents/Digivert/Auto Sampler and loads them as a Multi Player instrument.
+- Chord types beyond MAJ/MIN/MIN7/MAJ7/DIM, the diatonic shapes beyond 1-3-5/1-3-5-7, and the arp speed/offset ranges are our own choices: Elektron's manual doesn't list them.
+
+## Stage 4: FX library, send chain, master
 - All 23 Tonverk FX machines: Channel EQ, Chrono Pitch, Comb ±, Compressor, Daisy Delay, Degrader, Dirtshaper, Filter Folder, Filterbank, Frequency Warper, Infinite Flanger, Low-pass Filter, Multimode Filter, Panoramic Chorus, Parametric EQ, Phase 98, Pulse Gate, Rumsklang Reverb, Saturator Delay, Steel Box Reverb, Supervoid Reverb, Transient Ctrl, Warble. Each slot lists only the effects the hardware allows there (track, bus, send, mix), in its order; picking one loads its starting settings.
 - Digitakt II send chain: a send track can feed the sends after it (chorus > delay > reverb).
 - Master overdrive (MOVD) on the mix track, after its effect.

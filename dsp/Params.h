@@ -39,6 +39,10 @@ enum P : int {
     MOVD,                                                                    // master overdrive (mix track, Digitakt II)
     XL1SPD, XL1MUL, XL1FAD, XL1DST, XL1WAV, XL1SPH, XL1MOD, XL1DEP,          // FX LFO 1 (audio: MOD > FX LFO 1; bus/send/mix: MOD > LFO 1)
     XL2SPD, XL2MUL, XL2FAD, XL2DST, XL2WAV, XL2SPH, XL2MOD, XL2DEP,          // FX LFO 2
+    // stage 5 (appended): arpeggiator (Tonverk: part of the preset) and Euclidean sequencer (Digitakt II)
+    ARPM, ASPD, ARNG, ANLN, ALEN,
+    AO1, AO2, AO3, AO4, AO5, AO6, AO7, AO8, AO9, AO10, AO11, AO12, AO13, AO14, AO15, AO16, AMSK,
+    EUC, PL1, PL2, EOP, RO1, RO2, TRO,
     NUM_P
 };
 
@@ -214,12 +218,41 @@ inline const ParamDef kParams[NUM_P] = {
     {"xl2sph","SPH",0,127,0,PG_MOD,false,"FX LFO 2 start phase."},
     {"xl2mod","MODE",0,4,1,PG_MOD,true,"FX LFO 2 trig mode."},
     {"xl2dep","DEP",-64,63,0,PG_MOD,false,"FX LFO 2 depth."},
+    {"arpm","ARP",0,5,0,PG_TRIG,true,"Arpeggiator: OFF, TRUE (notes in the order you play them), UP, DOWN, CYCLE (up then down) or RAND. Held notes and chords from FL's piano roll and from the sequencer are arpeggiated."},
+    {"aspd","SPD",0,9,3,PG_TRIG,true,"Arpeggiator speed, synced to the tempo and the track speed: 1/64 to 1 bar."},
+    {"arng","RANGE",1,4,1,PG_TRIG,true,"Octave range: after each pass through the notes the arpeggio moves up an octave, until it has covered this many octaves, then starts again."},
+    {"anln","N.LEN",1,128,6,PG_TRIG,true,"Length of each arpeggiated note, in eighths of a step (8 = one step). 128 = holds until the next note."},
+    {"alen","A.LEN",1,16,16,PG_TRIG,true,"Arpeggio length: how many arpeggiator steps (with their own offset and on/off) before the step pattern starts again. The editor below sets each step."},
+    {"ao1","OFS1",-24,24,0,PG_TRIG,true,"Arpeggiator step 1: transposes the note this step plays, in semitones."},
+    {"ao2","OFS2",-24,24,0,PG_TRIG,true,"Arpeggiator step 2: transposes the note this step plays, in semitones."},
+    {"ao3","OFS3",-24,24,0,PG_TRIG,true,"Arpeggiator step 3: transposes the note this step plays, in semitones."},
+    {"ao4","OFS4",-24,24,0,PG_TRIG,true,"Arpeggiator step 4: transposes the note this step plays, in semitones."},
+    {"ao5","OFS5",-24,24,0,PG_TRIG,true,"Arpeggiator step 5: transposes the note this step plays, in semitones."},
+    {"ao6","OFS6",-24,24,0,PG_TRIG,true,"Arpeggiator step 6: transposes the note this step plays, in semitones."},
+    {"ao7","OFS7",-24,24,0,PG_TRIG,true,"Arpeggiator step 7: transposes the note this step plays, in semitones."},
+    {"ao8","OFS8",-24,24,0,PG_TRIG,true,"Arpeggiator step 8: transposes the note this step plays, in semitones."},
+    {"ao9","OFS9",-24,24,0,PG_TRIG,true,"Arpeggiator step 9: transposes the note this step plays, in semitones."},
+    {"ao10","OFS10",-24,24,0,PG_TRIG,true,"Arpeggiator step 10: transposes the note this step plays, in semitones."},
+    {"ao11","OFS11",-24,24,0,PG_TRIG,true,"Arpeggiator step 11: transposes the note this step plays, in semitones."},
+    {"ao12","OFS12",-24,24,0,PG_TRIG,true,"Arpeggiator step 12: transposes the note this step plays, in semitones."},
+    {"ao13","OFS13",-24,24,0,PG_TRIG,true,"Arpeggiator step 13: transposes the note this step plays, in semitones."},
+    {"ao14","OFS14",-24,24,0,PG_TRIG,true,"Arpeggiator step 14: transposes the note this step plays, in semitones."},
+    {"ao15","OFS15",-24,24,0,PG_TRIG,true,"Arpeggiator step 15: transposes the note this step plays, in semitones."},
+    {"ao16","OFS16",-24,24,0,PG_TRIG,true,"Arpeggiator step 16: transposes the note this step plays, in semitones."},
+    {"amsk","MUTES",0,65535,0,PG_TRIG,true,"Which arpeggiator steps are muted (set in the step editor under the knobs)."},
+    {"euc","EUC",0,1,0,PG_TRIG,true,"Euclidean mode (Digitakt II): two pulse generators spread trigs as evenly as possible over the track length. Your own trigs are hidden while it is on and come back when you turn it off. You can still lock settings on the generated trigs."},
+    {"pl1","PL1",0,64,4,PG_TRIG,true,"Pulse generator 1: how many trigs it spreads over the track."},
+    {"pl2","PL2",0,64,0,PG_TRIG,true,"Pulse generator 2: how many trigs it spreads over the track."},
+    {"eop","OP",0,3,0,PG_TRIG,true,"How the two generators combine: OR (all trigs of both), XOR (both, except where they land on the same step), AND (only where both land), SUB (generator 1 minus generator 2)."},
+    {"ro1","RO1",-64,63,0,PG_TRIG,true,"Rotates generator 1's trigs later (positive) or earlier (negative)."},
+    {"ro2","RO2",-64,63,0,PG_TRIG,true,"Rotates generator 2's trigs."},
+    {"tro","TRO",-64,63,0,PG_TRIG,true,"Track rotation: rotates the combined trigs of both generators."},
 };
 
 // UI pages: each subpage = 8 knobs A..H (-1 = empty)
 struct SubPage { const char* title; int knob[8]; };
 inline const SubPage kPages[][5] = {
-    /*TRIG*/ {{"TRIG", {NOTE, VEL, LEN, PROB, PORT, PTIM, -1, -1}}, {nullptr,{}}, {nullptr,{}}},
+    /*TRIG*/ {{"TRIG", {NOTE, VEL, LEN, PROB, PORT, PTIM, -1, -1}}, {"ARP", {ARPM, ASPD, ARNG, ANLN, ALEN, -1, -1, -1}}, {"EUCLID", {EUC, PL1, PL2, EOP, RO1, RO2, TRO, -1}}},
     /*SRC*/  {{"SRC", {TUNE, PLAY, XFAD, SLOT, STRT, LSTR, LEND, ENDP}}, {"WAVE", {-1, -1, -1, -1, -1, -1, -1, -1}}, {nullptr,{}}},
     /*FLTR*/ {{"FLTR 1", {FATK, FDEC, FSUS, FREL, FREQ, RESO, FTYP, FENV}}, {"FLTR 2", {FDEL, FSPR, KEYT, BASE, WDTH, -1, -1, -1}}, {nullptr,{}}},
     /*AMP*/  {{"AMP", {AATK, AHLD, ADEC, ASUS, AREL, OVER, PAN, VOL}}, {nullptr,{}}, {nullptr,{}}},
@@ -335,7 +368,7 @@ inline const int kSubNotes[8] = {60, 62, 64, 65, 67, 69, 71, 72};
 // Parameters each subtrack keeps for itself (the rest are shared by the whole track = the supertrack)
 inline bool perSub(int p) {
     if (p == SND1 || p == SND2 || p == SND3 || p == SROUT || p == CHOKE || p == EMODE) return true;
-    if (p == MACH || p == SLOT) return false;
+    if (p == MACH || p == SLOT || p >= ARPM) return false;
     const int pg = kParams[p].page;
     return pg == PG_TRIG || pg == PG_SRC || pg == PG_FLTR || pg == PG_AMP || pg == PG_MOD;
 }

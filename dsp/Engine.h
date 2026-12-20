@@ -92,11 +92,120 @@ inline const float kRetrigDiv[17] = {1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32
 struct TrackSeq { uint16_t length = 16; uint8_t speed = 4; Step steps[MAX_STEPS]; uint8_t pulse[2][16] = {DV_PG_INIT, DV_PG_INIT}; };
 // Slice points as fractions of the sample (so they still fit when a step locks another sample)
 struct SliceSet { int n = 0; float st[MAX_SLICES] = {}, en[MAX_SLICES] = {}, lp[MAX_SLICES] = {}; };
+// Pattern-level settings (stage 5): PAGE SETUP change/reset, pattern mutes, CHORD/SCALE setup (all stored in the pattern on Tonverk)
+struct PatHdr {
+    uint16_t change = 0;     // steps (at 1X) before a cued/chained pattern takes over; 0 = AUTO (the longest track)
+    uint16_t reset = 0;      // steps before every track restarts; 0 = INF
+    uint16_t mute = 0;       // PATTERN mute mode: tracks muted in this pattern only
+    uint8_t chordOn = 0, guide = 0, root = 0, scale = 0, shape = 0;   // shape 0 = MAJ (chromatic) / 1-3-5 (scales)
+};
 struct Pattern {
     TrackSeq t[NUM_TRACKS]; float swing = 50;      // swing 50..80 %
     Step sub[8][NUM_SUB][MAX_STEPS];               // subtrack lanes (share the track's length and speed)
     SliceSet slices[8];                            // Slice machine points per audio track
+    PatHdr hdr;
 };
+// AUTO change length: the longest track, in 1X steps
+inline int patternChangeSteps(const Pattern& p) {
+    if (p.hdr.change > 0) return p.hdr.change;
+    double mx = 1; for (const auto& ts : p.t) mx = std::max(mx, (double)ts.length / kSpeeds[ts.speed]);
+    return std::max(1, (int)std::ceil(mx - 1e-6));
+}
+
+// ---------------- banks: 8 x 16 patterns, each = kit (every track's sound) + sequence ----------------
+constexpr int NUM_SLOTS = 128;
+struct KitData { float base[NUM_TRACKS][NUM_P]; float sub[8][NUM_SUB][NUM_P]; };
+// A pattern slot as the audio thread keeps it: the kit plus only the steps that hold something (a full Pattern is ~2 MB).
+struct PatSlot {
+    KitData kit;
+    float swing = 50; uint16_t len[NUM_TRACKS] = {}; uint8_t spd[NUM_TRACKS] = {}; uint8_t pulse[NUM_TRACKS][2][16] = {};
+    SliceSet slices[8]; PatHdr hdr;
+    std::vector<uint32_t> keys; std::vector<Step> steps;   // key = lane << 8 | step; lanes 0-15 main, 16 + t*8 + s subtracks
+    int changeSteps = 16;
+};
+inline void packPattern(const Pattern& p, PatSlot& s) {
+    s.swing = p.swing; s.hdr = p.hdr; s.keys.clear(); s.steps.clear();
+    for (int t = 0; t < NUM_TRACKS; ++t) { s.len[t] = p.t[t].length; s.spd[t] = p.t[t].speed; std::memcpy(s.pulse[t], p.t[t].pulse, sizeof(s.pulse[t]));
+        for (int k = 0; k < MAX_STEPS; ++k) if (!p.t[t].steps[k].empty()) { s.keys.push_back((uint32_t)(t << 8 | k)); s.steps.push_back(p.t[t].steps[k]); } }
+    for (int t = 0; t < 8; ++t) { s.slices[t] = p.slices[t];
+        for (int sb = 0; sb < NUM_SUB; ++sb) for (int k = 0; k < MAX_STEPS; ++k) if (!p.sub[t][sb][k].empty()) { s.keys.push_back((uint32_t)((16 + t * 8 + sb) << 8 | k)); s.steps.push_back(p.sub[t][sb][k]); } }
+    s.changeSteps = patternChangeSteps(p);
+}
+// blank = a default Pattern kept for this (copying it is much faster than constructing 20 000 steps)
+inline void unpackPattern(const PatSlot& s, Pattern& p, const Pattern& blank) {
+    std::memcpy((void*)&p, (const void*)&blank, sizeof(Pattern));
+    p.swing = s.swing; p.hdr = s.hdr;
+    for (int t = 0; t < NUM_TRACKS; ++t) { p.t[t].length = (uint16_t)std::max(1, std::min<int>(MAX_STEPS, s.len[t])); p.t[t].speed = (uint8_t)std::min<int>(6, s.spd[t]); std::memcpy(p.t[t].pulse, s.pulse[t], sizeof(s.pulse[t])); }
+    for (int t = 0; t < 8; ++t) p.slices[t] = s.slices[t];
+    for (size_t i = 0; i < s.keys.size(); ++i) { const int lane = (int)(s.keys[i] >> 8), k = (int)(s.keys[i] & 255);
+        if (lane < 16) p.t[lane].steps[k] = s.steps[i]; else { const int l = lane - 16; if (l < 64) p.sub[l / 8][l % 8][k] = s.steps[i]; } }
+}
+// clear the sequence only (an empty pattern keeps the kit you came from)
+inline void clearSequence(Pattern& p, const Pattern& blank) { std::memcpy((void*)&p, (const void*)&blank, sizeof(Pattern)); }
+
+// ---------------- songs and chains ----------------
+struct SongRow { uint8_t pat = 0, label = 0; uint16_t reps = 1, len = 0, mute = 0; uint8_t muteSet = 0; };   // len 0 = the pattern's CHANGE
+constexpr int MAX_ROWS = 256, NUM_SONGS = 16, MAX_CHAIN = 64;
+struct PlayList { int n = 0; bool loop = true; SongRow rows[MAX_ROWS]; };
+inline const char* kRowLabels[16] = {"---", "INTRO", "VERSE", "PRE", "CHORUS", "BUILD", "DROP", "BREAK", "BRIDGE", "HOOK", "FILL", "OUTRO", "A", "B", "C", "D"};
+enum Transition { TR_SEQ, TR_JUMP, TR_START, TR_TEMP };
+inline const char* kTransNames[4] = {"SEQUENTIAL", "DIRECT JUMP", "DIRECT START", "TEMP JUMP"};
+
+// ---------------- arpeggiator, chord/scale, Euclidean tables ----------------
+inline const char* kArpModes[6] = {"OFF", "TRUE", "UP", "DOWN", "CYCLE", "RAND"};
+inline const float kArpDiv[10] = {0.25f, 0.5f, 2.0f / 3.0f, 1.0f, 4.0f / 3.0f, 2.0f, 8.0f / 3.0f, 4.0f, 8.0f, 16.0f};   // in 1X steps (1/16)
+inline const char* kArpDivNames[10] = {"1/64", "1/32", "1/16T", "1/16", "1/8T", "1/8", "1/4T", "1/4", "1/2", "1 BAR"};
+inline const char* kEopNames[4] = {"OR", "XOR", "AND", "SUB"};
+inline const char* kGuideNames[4] = {"OFF", "LIGHT", "SNAP", "FILTER"};
+inline const char* kNoteNames[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+// Tonverk manual appendix C (36 scales); intervals are the standard ones for each name. bit k = semitone k above the root.
+struct ScaleDef { const char* name; uint16_t bits; };
+constexpr uint16_t SB(std::initializer_list<int> l) { uint16_t b = 0; for (int i : l) b = (uint16_t)(b | (1u << i)); return b; }
+inline const ScaleDef kScales[36] = {
+    {"CHROMATIC", 0x0FFF}, {"IONIAN (MAJOR)", SB({0,2,4,5,7,9,11})}, {"DORIAN", SB({0,2,3,5,7,9,10})}, {"PHRYGIAN", SB({0,1,3,5,7,8,10})},
+    {"LYDIAN", SB({0,2,4,6,7,9,11})}, {"MIXOLYDIAN", SB({0,2,4,5,7,9,10})}, {"AEOLIAN (MINOR)", SB({0,2,3,5,7,8,10})}, {"LOCRIAN", SB({0,1,3,5,6,8,10})},
+    {"PENTATONIC MINOR", SB({0,3,5,7,10})}, {"PENTATONIC MAJOR", SB({0,2,4,7,9})}, {"MELODIC MINOR", SB({0,2,3,5,7,9,11})}, {"HARMONIC MINOR", SB({0,2,3,5,7,8,11})},
+    {"WHOLE TONE", SB({0,2,4,6,8,10})}, {"BLUES", SB({0,3,5,6,7,10})}, {"COMBO MINOR", SB({0,2,3,5,7,8,9,10,11})}, {"PERSIAN", SB({0,1,4,5,6,8,11})},
+    {"IWATO", SB({0,1,5,6,10})}, {"IN-SEN", SB({0,1,5,7,10})}, {"HIRAJOSHI", SB({0,2,3,7,8})}, {"PELOG", SB({0,1,3,7,8})},
+    {"PHRYGIAN DOMINANT", SB({0,1,4,5,7,8,10})}, {"WHOLE-HALF DIM", SB({0,2,3,5,6,8,9,11})}, {"HALF-WHOLE DIM", SB({0,1,3,4,6,7,9,10})}, {"SPANISH", SB({0,1,3,4,5,6,8,10})},
+    {"MAJOR LOCRIAN", SB({0,2,4,5,6,8,10})}, {"SUPER LOCRIAN", SB({0,1,3,4,6,8,10})}, {"DORIAN b2", SB({0,1,3,5,7,9,10})}, {"LYDIAN AUGMENTED", SB({0,2,4,6,8,9,11})},
+    {"LYDIAN DOMINANT", SB({0,2,4,6,7,9,10})}, {"DOUBLE HARMONIC MAJ", SB({0,1,4,5,7,8,11})}, {"LYDIAN #2 #6", SB({0,3,4,6,7,10,11})}, {"ULTRAPHRYGIAN", SB({0,1,3,4,7,8,9})},
+    {"HUNGARIAN MINOR", SB({0,2,3,6,7,8,11})}, {"ORIENTAL", SB({0,1,4,5,6,9,10})}, {"IONIAN #2 #5", SB({0,3,4,5,8,9,11})}, {"LOCRIAN bb3 bb7", SB({0,1,2,5,6,8,9})}};
+// CHROMATIC scale: chord TYPE (semitones; up to 4 notes, like a trig). Elektron names only a few (MAJ, MIN, MIN7, MAJ7, DIM); the rest is our own list.
+struct ChordDef { const char* name; int8_t iv[4]; };
+inline const ChordDef kChordTypes[18] = {
+    {"MAJ", {0,4,7,-1}}, {"MIN", {0,3,7,-1}}, {"SUS2", {0,2,7,-1}}, {"SUS4", {0,5,7,-1}}, {"DIM", {0,3,6,-1}}, {"AUG", {0,4,8,-1}}, {"5", {0,7,12,-1}},
+    {"MAJ6", {0,4,7,9}}, {"MIN6", {0,3,7,9}}, {"MAJ7", {0,4,7,11}}, {"MIN7", {0,3,7,10}}, {"DOM7", {0,4,7,10}}, {"MIN7b5", {0,3,6,10}}, {"DIM7", {0,3,6,9}},
+    {"mMAJ7", {0,3,7,11}}, {"ADD9", {0,4,7,14}}, {"mADD9", {0,3,7,14}}, {"7SUS4", {0,5,7,10}}};
+// other scales: diatonic SHAPE as scale degrees (1-3-5 = root, third, fifth of the scale). Elektron shows 1-3-5 and 1-3-5-7; the rest is our own list.
+inline const ChordDef kChordShapes[12] = {
+    {"1-3-5", {1,3,5,-1}}, {"1-3-5-7", {1,3,5,7}}, {"1-3", {1,3,-1,-1}}, {"1-5", {1,5,-1,-1}}, {"1-3-5-8", {1,3,5,8}}, {"1-5-8", {1,5,8,-1}},
+    {"1-2-5", {1,2,5,-1}}, {"1-4-5", {1,4,5,-1}}, {"1-3-7", {1,3,7,-1}}, {"1-3-5-9", {1,3,5,9}}, {"1-5-9", {1,5,9,-1}}, {"1-4-7", {1,4,7,-1}}};
+inline int numShapes(int scale) { return scale == 0 ? 18 : 12; }
+inline const char* shapeName(int scale, int shape) { return scale == 0 ? kChordTypes[std::max(0, std::min(17, shape))].name : kChordShapes[std::max(0, std::min(11, shape))].name; }
+inline bool inScale(int note, int root, int scale) { const int k = ((note - root) % 12 + 12) % 12; return (kScales[std::max(0, std::min(35, scale))].bits >> k) & 1; }
+// GUIDE SNAP: nearest note in the scale (ties go down)
+inline int snapToScale(int note, int root, int scale) { for (int d = 0; d < 12; ++d) { if (inScale(note - d, root, scale)) return note - d; if (inScale(note + d, root, scale)) return note + d; } return note; }
+// Notes the CHORD/SCALE setup makes from one played key (up to 4). Returns how many; 0 = the key is filtered out.
+inline int chordNotes(int note, const PatHdr& h, int out[4]) {
+    const int root = h.root % 12, sc = std::max(0, std::min(35, (int)h.scale));
+    int played = note;
+    if (h.guide == 3 && sc != 0 && !inScale(note, root, sc)) return 0;
+    if (h.guide == 2 && sc != 0) played = snapToScale(note, root, sc);
+    if (!h.chordOn) { out[0] = played; return 1; }
+    int n = 0; out[n++] = played;
+    if (sc == 0) { const auto& c = kChordTypes[std::min<int>(17, h.shape)]; for (int i = 1; i < 4; ++i) if (c.iv[i] >= 0) out[n++] = played + c.iv[i]; }
+    else {
+        int base = played; while (!inScale(base, root, sc) && base > 0) --base;        // added notes come from the nearest lower scale note
+        int deg[64]; int nd = 0; for (int o = 0; o < 3; ++o) for (int k = 0; k < 12; ++k) if (inScale(base + o * 12 + k, root, sc) && nd < 64) deg[nd++] = base + o * 12 + k;
+        const auto& c = kChordShapes[std::min<int>(11, h.shape)];
+        for (int i = 1; i < 4; ++i) if (c.iv[i] >= 1 && c.iv[i] - 1 < nd) out[n++] = deg[c.iv[i] - 1] + (played - base);
+    }
+    for (int i = 0; i < n; ++i) out[i] = std::max(0, std::min(127, out[i]));
+    return n;
+}
+// Euclidean generator: P pulses spread over L steps (hit on step 1), rotated by rot steps.
+inline bool eucHit(int j, int P, int L, int rot) { if (P <= 0 || L <= 0) return false; P = std::min(P, L); const int jj = (((j - rot) % L) + L) % L; return (jj * P) % L < P; }
 
 // JP-8000 supersaw curves (Szabo 2010): detune amount vs knob (0..1 -> 0..1, slow until the last 10%), main and copy levels vs MIX.
 inline float jpDetuneCurve(float x) {
@@ -168,6 +277,24 @@ struct Engine {
     float* trk[NUM_TRACKS][2]; float* outs[NUM_OUTS][2]; float* inj[8][2][2]; float* vbuf[2];
     double lastSeqPos = -1; bool wasPlaying = false; Rng rng;
 
+    // ---- stage 5: pattern banks, chains/songs, mutes (shared state)
+    std::atomic<const PatSlot*> slots[NUM_SLOTS]; std::shared_ptr<const PatSlot> slotOwn[NUM_SLOTS];   // slotOwn: message thread only
+    std::atomic<int> cue{-1}, transMode{TR_SEQ}, seqMode{0}, forceSlot{-1}, playingSlot{0}, songRow{-1}, songRep{0};
+    std::atomic<uint32_t> switchCount{0};          // odd while the audio thread is swapping a kit in (seqlock for the message thread)
+    std::atomic<int> globalMute{0};                // GLOBAL mute mode (project)
+    std::atomic<bool> songEnded{false};
+    std::atomic<float> rowProgress{0};
+    PlayList playList;                             // audio copy of the chain or song (processor pushes it)
+    std::unique_ptr<Pattern> blank;
+    // ---- audio-thread sequencing state
+    int curSlot = 0, tempReturn = -1; double patStartM = 0, seqBase = 0, expectM = -1e18; bool seqSilent = false; uint16_t effMute = 0;
+    // ---- arpeggiator (audio tracks) and live chord memory
+    struct Arp { uint8_t note[16] = {}; int gate[16] = {}; float vel[16] = {}; int n = 0; bool run = false; double wait = 0; int step = 0, idx = 0, oct = 0; };
+    Arp arp[8];
+    uint8_t chordMap[8][128][4];
+    struct EucCache { int key[6] = {-1, -1, -1, -1, -1, -1}; uint64_t bits[4] = {}; };
+    EucCache euc[NUM_TRACKS];
+
     static float defVal(int t, int p) {
         if (t == 12 && p == FX1T) return FX_CHORUS; if (t == 13 && p == FX1T) return FX_DELAY; if (t == 14 && p == FX1T) return FX_REVERB;
         if (t == 13 && p == F1A) return 16; if (t == 13 && p == F1D) return 50;
@@ -187,6 +314,9 @@ struct Engine {
         for (int i = 0; i < POOL; ++i) { pool[i].store(nullptr); poolGen[i].store(0); }
         for (int t = 0; t < 8; ++t) { inst[t].store(nullptr); instGen[t].store(0); }
         for (auto& w : wtPool) w.store(nullptr);
+        for (auto& sl : slots) sl.store(nullptr);
+        blank = std::make_unique<Pattern>();
+        std::memset(chordMap, NONE8, sizeof(chordMap));
     }
     void clearLocks() { for (auto& t : ovl) for (auto& v : t) v = std::nanf(""); for (auto& a : subOvl) for (auto& b : a) for (auto& v : b) v = std::nanf(""); }
 
@@ -217,6 +347,10 @@ struct Engine {
     void setWavetable(int slot, WtPtr w) {
         if (slot <= 0 || slot >= WTPOOL) return;
         retire(wtOwn[slot]); wtOwn[slot] = std::move(w); wtPool[slot].store(wtOwn[slot].get());
+    }
+    void setSlot(int i, std::shared_ptr<const PatSlot> sp) {
+        if (i < 0 || i >= NUM_SLOTS) return;
+        retire(slotOwn[i]); slotOwn[i] = std::move(sp); slots[i].store(slotOwn[i].get());
     }
     // call ~10x a second from the message thread: frees retired data once no audio block can still be using it
     void collectGarbage() { for (auto& r : graveyard) ++r.ticks; graveyard.erase(std::remove_if(graveyard.begin(), graveyard.end(), [](const Retired& r) { return r.ticks > 30; }), graveyard.end()); }
@@ -277,7 +411,65 @@ struct Engine {
         return v;
     }
 
+    bool arpOn(int t) const { return t >= 0 && t < 8 && (int)pv(t, ARPM) > 0 && machineOf(t) != M_SUB; }
+    // Notes from the sequencer and from MIDI: the arpeggiator takes them when it is on, otherwise they play.
     void noteOn(int t, int note, float vel, int gateSamples, bool fromSeq, int sub = -1) {
+        if (sub < 0 && arpOn(t)) { if (!fromSeq) liveTrig[t] = true; arpAdd(t, note, vel, gateSamples); return; }
+        playNote(t, note, vel, gateSamples, fromSeq, sub);
+    }
+    void arpAdd(int t, int note, float vel, int gate) {
+        Arp& a = arp[t];
+        for (int i = 0; i < a.n; ++i) if (a.note[i] == note) { a.gate[i] = gate; a.vel[i] = vel; return; }
+        if (a.n >= 16) { for (int i = 0; i < 15; ++i) { a.note[i] = a.note[i + 1]; a.gate[i] = a.gate[i + 1]; a.vel[i] = a.vel[i + 1]; } a.n = 15; }
+        a.note[a.n] = (uint8_t)note; a.gate[a.n] = gate; a.vel[a.n] = vel; ++a.n;
+        if (!a.run) { a.run = true; a.wait = 0; a.step = 0; a.idx = 0; a.oct = 0; }   // the first key starts the arpeggio straight away
+    }
+    void arpRemove(int t, int note) {
+        Arp& a = arp[t];
+        for (int i = 0; i < a.n; ++i) if (a.note[i] == note && a.gate[i] < 0) { for (int j = i; j < a.n - 1; ++j) { a.note[j] = a.note[j + 1]; a.gate[j] = a.gate[j + 1]; a.vel[j] = a.vel[j + 1]; } --a.n; return; }
+    }
+    double arpTickSamples(int t, float bpm) const {
+        const int sp = std::max(0, std::min(9, (int)pv(t, ASPD)));
+        return (double)kArpDiv[sp] * 60.0 / bpm / 4.0 / kSpeeds[pat.t[t].speed] * sr;
+    }
+    // one arpeggiator step: pick the next note (by MODE), add the octave and this step's offset, play it unless the step is muted
+    void arpTick(int t, float bpm) {
+        Arp& a = arp[t];
+        const int mode = (int)pv(t, ARPM);
+        if (mode <= 0 || a.n == 0) { a.run = false; a.n = mode <= 0 ? 0 : a.n; return; }
+        int ord[16]; const int n = a.n; for (int i = 0; i < n; ++i) ord[i] = i;
+        if (mode == 2 || mode == 4) std::sort(ord, ord + n, [&](int x, int y) { return a.note[x] < a.note[y]; });
+        if (mode == 3) std::sort(ord, ord + n, [&](int x, int y) { return a.note[x] > a.note[y]; });
+        const int cyc = mode == 4 ? std::max(1, 2 * n - 2) : n;
+        if (a.idx >= cyc) a.idx = 0;
+        int pick;
+        if (mode == 5) pick = ord[std::min(n - 1, (int)(rng.next() * n))];
+        else if (mode == 4 && a.idx >= n) pick = ord[2 * n - 2 - a.idx]; else pick = ord[std::min(a.idx, n - 1)];
+        const int alen = std::max(1, std::min(16, (int)pv(t, ALEN))), st = a.step % alen;
+        const int mutes = (int)pv(t, AMSK);
+        if (!((mutes >> st) & 1)) {
+            const int note = std::max(0, std::min(127, (int)a.note[pick] + 12 * a.oct + (int)pv(t, AO1 + st)));
+            const float nl = pv(t, ANLN);
+            const double tick = arpTickSamples(t, bpm);
+            const int gate = nl >= 128 ? (int)tick : std::max(1, (int)(nl / 8.0f * 60.0f / bpm / 4.0f / kSpeeds[pat.t[t].speed] * sr));
+            playNote(t, note, a.vel[pick], gate, true);
+        }
+        a.step = (a.step + 1) % alen;
+        if (++a.idx >= cyc) { a.idx = 0; a.oct = (a.oct + 1) % std::max(1, std::min(4, (int)pv(t, ARNG))); }
+    }
+    // Live MIDI (FL piano roll) on an audio track goes through the pattern's CHORD/SCALE setup first.
+    void liveNoteOn(int t, int note, float vel) {
+        int nn[4]; const int k = (machineOf(t) == M_SUB) ? (nn[0] = note, 1) : chordNotes(note, pat.hdr, nn);
+        for (int i = 0; i < 4; ++i) chordMap[t][note][i] = i < k ? (uint8_t)nn[i] : NONE8;
+        for (int i = 0; i < k; ++i) noteOn(t, nn[i], vel, -1, false);
+    }
+    void liveNoteOff(int t, int note) {
+        for (int i = 0; i < 4; ++i) { const int m = chordMap[t][note][i]; if (m == NONE8) continue; chordMap[t][note][i] = NONE8;
+            bool still = false; for (int q = 0; q < 128 && !still; ++q) for (int j = 0; j < 4; ++j) if (chordMap[t][q][j] == m) { still = true; break; }
+            if (still) continue;                                       // another held key still makes this note
+            arpRemove(t, m); noteOff(t, m); }
+    }
+    void playNote(int t, int note, float vel, int gateSamples, bool fromSeq, int sub = -1) {
         if (!fromSeq && t >= 0 && t < NUM_TRACKS) liveTrig[t] = true;   // notes you play (FL piano roll, keyboard) restart FX LFOs, Pulse Gate etc. too
         (void)fromSeq;
         const int mach = machineOf(t);
@@ -866,6 +1058,123 @@ struct Engine {
     struct MidiEv { int off; int type; int ch; int note; float vel; }; // type 1 on, 0 off
 
     const Step& laneStep(int t, int sub, long long k) const { const int L = std::max<int>(1, pat.t[t].length); return sub < 0 ? pat.t[t].steps[k % L] : pat.sub[t][sub][k % L]; }
+    // Euclidean mode: which steps the two generators fill (cached per track)
+    bool eucMode(int t) const { return base[t][EUC].load(std::memory_order_relaxed) >= 0.5f; }
+    bool eucStep(int t, int idx) {
+        auto& c = euc[t]; const int L = std::max<int>(1, pat.t[t].length);
+        const int key[6] = {L, (int)base[t][PL1].load(), (int)base[t][PL2].load(), (int)base[t][RO1].load() * 4 + (int)base[t][EOP].load(), (int)base[t][RO2].load(), (int)base[t][TRO].load()};
+        if (std::memcmp(key, c.key, sizeof key) != 0) {
+            std::memcpy(c.key, key, sizeof key); for (auto& b : c.bits) b = 0;
+            const int p1 = key[1], p2 = key[2], op = (int)base[t][EOP].load(), r1 = (int)base[t][RO1].load(), r2 = key[4], tro = key[5];
+            for (int j = 0; j < L; ++j) {
+                const int jj = (((j - tro) % L) + L) % L;
+                const bool a = eucHit(jj, p1, L, r1), b = eucHit(jj, p2, L, r2);
+                const bool on = op == 0 ? (a || b) : op == 1 ? (a != b) : op == 2 ? (a && b) : (a && !b);
+                if (on) c.bits[j >> 6] |= 1ull << (j & 63);
+            }
+        }
+        return idx >= 0 && idx < MAX_STEPS && ((c.bits[idx >> 6] >> (idx & 63)) & 1);
+    }
+    // The step that plays at k: in Euclidean mode a generated step is always a note trig (with the step's own locks, if any).
+    bool effStep(int t, int sub, long long k, Step& out) {
+        const Step& st = laneStep(t, sub, k);
+        if (sub < 0 && eucMode(t)) { const int idx = (int)(k % std::max<int>(1, pat.t[t].length)); if (!eucStep(t, idx)) return false; out = st; out.kind = 1; return true; }
+        if (st.empty()) return false;
+        out = st; return true;
+    }
+
+    // ---------------- pattern switching (audio thread) ----------------
+    void switchTo(int slot) {
+        slot = std::max(0, std::min(NUM_SLOTS - 1, slot));
+        switchCount.fetch_add(1, std::memory_order_acq_rel);
+        if (const PatSlot* ps = slots[slot].load(std::memory_order_acquire)) {
+            for (int t = 0; t < NUM_TRACKS; ++t) for (int p = 0; p < NUM_P; ++p) if (p != LEVEL) base[t][p].store(ps->kit.base[t][p], std::memory_order_relaxed);
+            for (int t = 0; t < 8; ++t) for (int sb = 0; sb < NUM_SUB; ++sb) for (int p = 0; p < NUM_P; ++p) subBase[t][sb][p].store(ps->kit.sub[t][sb][p], std::memory_order_relaxed);
+            unpackPattern(*ps, pat, *blank);
+        } else clearSequence(pat, *blank);
+        curSlot = slot; playingSlot.store(slot);
+        switchCount.fetch_add(1, std::memory_order_release);
+        clearLocks();
+        for (int t = 0; t < NUM_TRACKS; ++t) { lastCond[t] = hadCond[t] = false; lastPlayedK[t] = -1000000; }
+        for (int t = 0; t < 8; ++t) for (int sb = 0; sb < NUM_SUB; ++sb) { lastCondSub[t][sb] = hadCondSub[t][sb] = false; lastPlayedKSub[t][sb] = -1000000; }
+    }
+    int slotChange(int s) const { if (s == curSlot) return patternChangeSteps(pat); const PatSlot* ps = slots[s].load(std::memory_order_acquire); return ps ? ps->changeSteps : 16; }
+    // Where the sequencer is at song position m (in 1X steps from the start of FL's timeline): switches pattern if needed,
+    // sets seqBase (where the tracks' step 1 is) and returns the next position where that could change.
+    double locate(double m, bool jumped, double eps) {
+        seqSilent = false; effMute = (uint16_t)(globalMute.load() & 0xFFFF);
+        if (seqMode.load() == 1 && playList.n > 0) {               // chain or song: the position follows FL's timeline
+            double total = 0; for (int r = 0; r < playList.n; ++r) { const auto& row = playList.rows[r]; total += (double)(row.len ? row.len : slotChange(row.pat)) * std::max<int>(1, row.reps); }
+            if (total <= 0) total = 16;
+            double mm = m;
+            if (m < 0) mm = 0;
+            if (mm >= total - eps) { if (!playList.loop) { seqSilent = true; songEnded.store(true); songRow.store(playList.n); return 1e18; } mm = std::fmod(mm, total); if (mm > total - eps) mm = 0; }
+            songEnded.store(false);
+            double acc = 0; int r = 0; double L = 16;
+            for (; r < playList.n; ++r) { const auto& row = playList.rows[r]; L = (double)(row.len ? row.len : slotChange(row.pat)); const double tt = L * std::max<int>(1, row.reps); if (mm < acc + tt - eps) break; acc += tt; }
+            if (r >= playList.n) { r = playList.n - 1; }
+            const auto& row = playList.rows[r];
+            if (row.pat != curSlot) { switchTo(row.pat); L = (double)(row.len ? row.len : slotChange(row.pat)); }
+            const double off = std::max(0.0, mm - acc); const int rep = std::min(std::max<int>(1, row.reps) - 1, (int)std::floor((off + eps) / std::max(1.0, L)));
+            patStartM = m - (off - rep * L);
+            songRow.store(r); songRep.store(rep); rowProgress.store((float)((off) / std::max(1.0, L * std::max<int>(1, row.reps))));
+            if (row.muteSet) effMute = (uint16_t)(effMute | row.mute); else effMute = (uint16_t)(effMute | pat.hdr.mute);
+            double next = patStartM + L;
+            seqBase = patStartM;
+            if (pat.hdr.reset > 0) { const double R = pat.hdr.reset; seqBase = patStartM + std::floor((m - patStartM + eps) / R) * R; next = std::min(next, seqBase + R); }
+            return next;
+        }
+        songRow.store(-1);
+        double change = patternChangeSteps(pat);
+        if (jumped) patStartM = std::floor((m + eps) / change) * change;
+        const int c = cue.load();
+        double next = 1e18;
+        if (c >= 0 || tempReturn >= 0) {
+            const int mode = c >= 0 ? transMode.load() : TR_SEQ;
+            const double tol = 2.0 * eps;   // a block can start up to one sample after the boundary
+            const double b = (mode == TR_SEQ) ? patStartM + std::ceil((m - patStartM - tol) / change) * change : std::ceil(m - tol);
+            if (m >= b - eps) {
+                const int target = c >= 0 ? c : tempReturn, from = curSlot;
+                if (c >= 0) cue.store(-1);
+                if (mode == TR_TEMP) { if (tempReturn < 0) tempReturn = from; } else tempReturn = -1;
+                if (target != curSlot || mode == TR_START) switchTo(target);
+                if (mode == TR_SEQ || mode == TR_START) patStartM = b;
+                change = patternChangeSteps(pat);
+            } else next = b;
+        }
+        if (tempReturn >= 0) next = std::min(next, patStartM + std::ceil((m - patStartM + eps) / change) * change);   // TEMP JUMP goes back at the pattern end
+        effMute = (uint16_t)(effMute | pat.hdr.mute);
+        seqBase = patStartM;
+        if (pat.hdr.reset > 0) { const double R = pat.hdr.reset; seqBase = patStartM + std::floor((m - patStartM + eps) / R) * R; next = std::min(next, seqBase + R); }
+        return next;
+    }
+    // Entry point for each host block: splits it where a pattern change or track reset falls, so the new pattern starts on the exact sample.
+    void run(float** out, int numOutPairs, int n, const HostInfo& hi, const MidiEv* midi, int nMidi) {
+        n = std::min(n, maxBlock);
+        const int fs = forceSlot.exchange(-1); if (fs >= 0) { curSlot = fs; playingSlot.store(fs); }
+        if (!hi.playing) {
+            const int c = cue.load(); if (c >= 0 && seqMode.load() == 0) { cue.store(-1); tempReturn = -1; if (c != curSlot) switchTo(c); }
+            effMute = (uint16_t)(globalMute.load() & 0xFFFF); expectM = -1e18;
+            process(out, numOutPairs, n, hi, midi, nMidi); return;
+        }
+        const double bpm = std::max(20.0, hi.bpm), spb = 4.0 * bpm / 60.0 / sr, eps = spb * 0.5;
+        const double m0 = hi.ppq * 4.0;
+        bool jumped = !wasPlaying || std::fabs(m0 - expectM) > 0.25;
+        int done = 0;
+        while (done < n) {
+            const double m = m0 + done * spb;
+            const double next = locate(m, jumped, eps); jumped = false;
+            int len = n - done;
+            if (next < m + len * spb) len = std::max(1, std::min(n - done, (int)std::ceil((next - m) / spb - 1e-9)));
+            int a = 0, cnt = 0; while (a < nMidi && midi[a].off < done) ++a; while (a + cnt < nMidi && midi[a + cnt].off < done + len) ++cnt;
+            MidiEv mv[256]; const int cm = std::min(cnt, 256); for (int i = 0; i < cm; ++i) { mv[i] = midi[a + i]; mv[i].off -= done; }
+            float* o[2 * NUM_OUTS]; for (int i = 0; i < 2 * numOutPairs && i < 2 * NUM_OUTS; ++i) o[i] = out[i] ? out[i] + done : nullptr;
+            HostInfo h2 = hi; h2.ppq = m / 4.0;
+            process(o, numOutPairs, len, h2, mv, cm);
+            done += len;
+        }
+        expectM = m0 + n * spb;
+    }
 
     void process(float** out, int numOutPairs, int n, const HostInfo& hi, const MidiEv* midi, int nMidi) {
         n = std::min(n, maxBlock);
@@ -873,7 +1182,8 @@ struct Engine {
         for (int o = 0; o < NUM_OUTS; ++o) { std::fill(outs[o][0], outs[o][0] + n, 0.0f); std::fill(outs[o][1], outs[o][1] + n, 0.0f); }
         for (int t = 0; t < 8; ++t) for (int k = 0; k < 2; ++k) for (int c = 0; c < 2; ++c) std::fill(inj[t][k][c], inj[t][k][c] + n, 0.0f);
         const float bpm = (float)std::max(20.0, hi.bpm); curBpm = bpm;
-        if (wasPlaying && !hi.playing) { for (auto& tv : voices) for (auto& v : tv) if (v.active && v.gateLeft >= 0) releaseVoice(v); }
+        if (wasPlaying && !hi.playing) { for (auto& tv : voices) for (auto& v : tv) if (v.active && v.gateLeft >= 0) releaseVoice(v);
+            for (auto& a : arp) { int k = 0; for (int i = 0; i < a.n; ++i) if (a.gate[i] < 0) { a.note[k] = a.note[i]; a.gate[k] = a.gate[i]; a.vel[k] = a.vel[i]; ++k; } a.n = k; if (!k) a.run = false; } }
         if (!wasPlaying && hi.playing) {
             for (int t = 0; t < NUM_TRACKS; ++t) { lastCond[t] = hadCond[t] = false; lastPlayedK[t] = -1000000; }
             for (int t = 0; t < 8; ++t) for (int s = 0; s < NUM_SUB; ++s) { lastCondSub[t][s] = hadCondSub[t][s] = false; lastPlayedKSub[t][s] = -1000000; }
@@ -884,14 +1194,14 @@ struct Engine {
         // collect sequencer events (sample-accurate)
         Ev evs[768]; int nev = 0; bool trigged[NUM_TRACKS] = {};
         for (int t = 0; t < NUM_TRACKS; ++t) { trigged[t] = liveTrig[t]; liveTrig[t] = false; }
-        if (hi.playing) {
+        if (hi.playing && !seqSilent) {
             const double ppqPerSample = bpm / 60.0 / sr;
             auto scanLane = [&](int t, int sub) {
                 const TrackSeq& ts = pat.t[t]; const float spd = kSpeeds[ts.speed];
-                const double s0 = hi.ppq * 4.0 * spd, s1 = (hi.ppq + ppqPerSample * n) * 4.0 * spd;
+                const double s0 = (hi.ppq * 4.0 - seqBase) * spd, s1 = ((hi.ppq + ppqPerSample * n) * 4.0 - seqBase) * spd;
                 for (long long k = (long long)std::floor(s0) - 17; k <= (long long)std::ceil(s1) + 1; ++k) {
                     if (k < 0) continue;
-                    const Step& st = laneStep(t, sub, k); if (st.empty()) continue;
+                    Step st; if (!effStep(t, sub, k, st)) continue;
                     double te = (double)k + st.micro / 24.0;
                     if ((k & 1) && pat.swing > 50) te += (pat.swing - 50.0) / 50.0;
                     if (te >= s0 && te < s1 && nev < 760) evs[nev++] = {(int)((te - s0) / (s1 - s0) * n), t, sub, k, 0};
@@ -905,6 +1215,7 @@ struct Engine {
                 }
             };
             for (int t = 0; t < NUM_TRACKS; ++t) {
+                if ((effMute >> t) & 1) continue;          // muted tracks don't trig (their sound still rings out)
                 scanLane(t, -1);
                 if (t < 8 && machineOf(t) == M_SUB) for (int s = 0; s < NUM_SUB; ++s) scanLane(t, s);
             }
@@ -916,9 +1227,14 @@ struct Engine {
             int next = n;
             if (ei < nev) next = std::min(next, evs[ei].off);
             if (mi < nMidi) next = std::min(next, midi[mi].off);
-            if (next > cur) { renderAudioTracks(cur, next - cur, bpm); cur = next; }
+            for (int t = 0; t < 8; ++t) if (arp[t].run) next = std::min(next, cur + std::max(0, (int)std::ceil(arp[t].wait - 1e-9)));
+            if (next > cur) { renderAudioTracks(cur, next - cur, bpm);
+                const int d = next - cur;
+                for (auto& a : arp) { if (!a.run && a.n == 0) continue; a.wait -= d;
+                    int k = 0; for (int i = 0; i < a.n; ++i) { if (a.gate[i] >= 0) { a.gate[i] -= d; if (a.gate[i] <= 0) continue; } a.note[k] = a.note[i]; a.gate[k] = a.gate[i]; a.vel[k] = a.vel[i]; ++k; } a.n = k; }
+                cur = next; }
             while (ei < nev && evs[ei].off <= cur) {
-                const Ev& e = evs[ei++]; const TrackSeq& ts = pat.t[e.t]; const Step& st = laneStep(e.t, e.sub, e.k);
+                const Ev& e = evs[ei++]; const TrackSeq& ts = pat.t[e.t]; Step st; if (!effStep(e.t, e.sub, e.k, st)) continue;
                 long long& lp = e.sub < 0 ? lastPlayedK[e.t] : lastPlayedKSub[e.t][e.sub];
                 if (e.retrigIdx == 0) {
                     const long long loop = e.k / std::max<int>(1, ts.length);
@@ -934,8 +1250,11 @@ struct Engine {
             while (mi < nMidi && midi[mi].off <= cur) {
                 const MidiEv& m = midi[mi++]; const int t = m.ch - 1;
                 if (t < 0 || t >= 8) continue;
-                if (m.type == 1) noteOn(t, m.note, m.vel, -1, false); else noteOff(t, m.note);
+                if (m.type == 1) liveNoteOn(t, m.note, m.vel); else liveNoteOff(t, m.note);
             }
+            for (int t = 0; t < 8; ++t) { auto& a = arp[t]; if (!a.run) continue;
+                if (!arpOn(t)) { a.run = false; a.n = 0; continue; }
+                if (a.wait <= 0.5) { arpTick(t, bpm); a.wait += std::max(16.0, arpTickSamples(t, bpm)); } }
         }
         // FX, routing, mixing (block level)
         FxCtx ctx; ctx.sr = sr; ctx.bpm = bpm;
@@ -956,7 +1275,7 @@ struct Engine {
             const int type = (int)pv(t, slot == 0 ? FX1T : FX2T); if (type == FX_BYPASS) return;
             float p[8]; for (int i = 0; i < 8; ++i) p[i] = clampf(pv(t, (slot == 0 ? F1A : F2A) + i) + xmod[t][slot * 8 + i], 0, 127);
             ctx.stepsPerSec = bpm / 60.0f * 4.0f * kSpeeds[pat.t[t].speed]; ctx.noteTrig = trigged[t];
-            ctx.loopSteps = pat.t[t].length; ctx.playing = hi.playing; ctx.stepPos = hi.playing ? hi.ppq * 4.0 * kSpeeds[pat.t[t].speed] : -1.0;
+            ctx.loopSteps = pat.t[t].length; ctx.playing = hi.playing; ctx.stepPos = hi.playing ? (hi.ppq * 4.0 - seqBase) * kSpeeds[pat.t[t].speed] : -1.0;
             ctx.scL = ctx.scR = nullptr; ctx.pulse = pat.t[t].pulse[slot];
             if (type == FX_COMP && t >= 8 && kindOf(t) != TK_SEND) {   // sidechain source (bus and mix tracks): 1-8 tracks, 9-12 buses
                 const int scs = std::max(0, std::min(12, (int)std::lround(p[5] / 127.0f * 12.0f)));
