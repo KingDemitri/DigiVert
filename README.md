@@ -3,7 +3,14 @@
 One plugin that works like a Digitakt II and a Tonverk together (own name and look; no Elektron samples, firmware or artwork).
 Feature map: https://claude.ai/artifact/RaDm9hCppWD5Z9fUdm2e2S
 
-## Stage 5 (this build): patterns, songs, arpeggiator, chords, Euclidean, Auto Sampler, presets
+## Stage 5.1: from Elektron's OS 1.5 / Wavefinder / Subtracks / sampling videos and Digitakt II OS 1.10
+- Track SETUP > CONTROLS (Tonverk 11.1.13-18): key tracking, velocity (per subtrack on Subtracks), pitch bend, aftertouch, mod wheel (CC 1), breath (CC 2), each with 4 destinations and bipolar depth. PB.DEP (SETUP 2) bends the pitch with FL's pitch bend.
+- Digitakt II filter machines (FLTR 2 > FILTER): MULTI-MODE, LOWPASS 4, EQ, COMB-, COMB+, LEGACY.
+- Wavefinder oscillator 2 detune now +-24 semitones (the tutorial uses +19).
+- MEMORIZE snapshots are saved with the project; right-click a page tab to recall just that page.
+- Auto Sampler shows an estimated time and size.
+
+## Stage 5: patterns, songs, arpeggiator, chords, Euclidean, Auto Sampler, presets
 - 8 banks x 16 patterns (PTN button). Each pattern keeps its own sounds (every knob of every track) and its own sequence, like the hardware; an empty pattern starts with the sounds you came from. Copy / paste / clear, MEMORIZE / RECALL snapshot, MIDI program change 0-127 picks A01-H16.
 - TRANSITION: SEQUENTIAL (at the end of the pattern's CHANGE length), DIRECT JUMP, DIRECT START, TEMP JUMP. Pattern CHANGE (AUTO = longest track) and RESET.
 - Chains (up to 64) and 16 songs of up to 256 rows (pattern, label, plays, length, row mutes, END loop/stop). Chains and songs follow FL's timeline, so bar 1 in FL is the start of row 1 and you can jump around. Row tempo isn't used (FL sets the tempo).

@@ -244,6 +244,8 @@ struct Voice {
     float prevPos[2] = {-1, -1}, prevLev[2] = {0, 0}, prevMix = 0, prevDt = 0; float nzLp = 0, nzHp = 0, nmz = 0;
     // machine filter (Grainer, Stretcher)
     Biquad shLo[2], shHi[2]; SVF ma[2], mb[2];
+    // Digitakt II COMB-/COMB+ filter machines
+    static constexpr int COMBN = 4096; int combW = 0; float combLp[2] = {0, 0};   // the delay lines live in Engine::combMem
 };
 
 struct Engine {
@@ -292,6 +294,9 @@ struct Engine {
     struct Arp { uint8_t note[16] = {}; int gate[16] = {}; float vel[16] = {}; int n = 0; bool run = false; double wait = 0; int step = 0, idx = 0, oct = 0; };
     Arp arp[8];
     uint8_t chordMap[8][128][4];
+    float ctl[8][4] = {};
+    std::unique_ptr<float[]> combMem = std::unique_ptr<float[]>(new float[(size_t)8 * MAX_VOICES * 2 * Voice::COMBN]());   // comb filter delay lines, one pair per voice
+    float* combOf(const Voice& v, int c) { const size_t i = (size_t)(&v - &voices[0][0]); return combMem.get() + (i * 2 + (size_t)c) * Voice::COMBN; }                          // per audio track: pitch bend (-1..1), aftertouch, mod wheel, breath (0..1) from FL
     struct EucCache { int key[6] = {-1, -1, -1, -1, -1, -1}; uint64_t bits[4] = {}; };
     EucCache euc[NUM_TRACKS];
 
@@ -366,10 +371,11 @@ struct Engine {
     inline float spv(int t, int s, int p) const { const float o = subOvl[t][s][p]; return o == o ? o : subBase[t][s][p].load(std::memory_order_relaxed); }
     int machineOf(int t) const { return t < 8 ? std::max(0, std::min(M_COUNT - 1, (int)base[t][MACH].load(std::memory_order_relaxed))) : 0; }
 
-    struct Mods { int dst[3] = {-1, -1, -1}; float amt[3] = {0, 0, 0}; };
+    static constexpr int MAXMOD = 3 + 24;   // mod env, LFO 2, LFO 1, then 6 track-setup sources x 4
+    struct Mods { int n = 3; int dst[MAXMOD] = {-1, -1, -1}; float amt[MAXMOD] = {0, 0, 0}; };
     inline float mp(const Voice& vo, int t, int p, const Mods& m) const {
         float v = vp(vo, t, p);
-        for (int i = 0; i < 3; ++i) if (m.dst[i] == p) v += m.amt[i] * (kParams[p].hi - kParams[p].lo) * 0.5f;
+        for (int i = 0; i < m.n; ++i) if (m.dst[i] == p) v += m.amt[i] * (kParams[p].hi - kParams[p].lo) * 0.5f;
         return clampf(v, kParams[p].lo, kParams[p].hi);
     }
 
@@ -569,7 +575,8 @@ struct Engine {
         v->l1.trig((int)vp(*v, t, L1MOD), vp(*v, t, L1SPH)); v->l2.trig((int)vp(*v, t, L2MOD), vp(*v, t, L2SPH));
         if (!wasActive) for (int c = 0; c < 2; ++c) { v->shLo[c].reset(); v->shHi[c].reset(); v->ma[c].reset(); v->mb[c].reset(); }
         if (pmode == 1 && sub < 0) { trackLfo[t][0].trig((int)pv(t, L1MOD), pv(t, L1SPH)); trackLfo[t][1].trig((int)pv(t, L2MOD), pv(t, L2SPH)); }
-        if (!wasActive) for (int c = 0; c < 2; ++c) { v->mm[c].reset(); v->bwH[c].reset(); v->bwL[c].reset(); }
+        if (!wasActive) { for (int c = 0; c < 2; ++c) { v->mm[c].reset(); v->bwH[c].reset(); v->bwL[c].reset(); v->ma[c].reset(); v->mb[c].reset(); v->combLp[c] = 0; }
+                          const int fmx = (int)pv(t, FMACH); if (fmx == 3 || fmx == 4) { std::memset(combOf(*v, 0), 0, sizeof(float) * 2 * Voice::COMBN); v->combW = 0; } }
         // start position
         double lo, hi; regionBounds(*v, t, Mods(), lo, hi);
         v->pos = v->rev ? hi : lo;
@@ -644,6 +651,16 @@ struct Engine {
             md.dst[1] = (int)vp(v, t, L2DST) - 1; md.amt[1] = o2 * mp(v, t, L2DEP, md) / 64.0f;
             const float o1 = lb.run(m, sr, stepsPerSec, mp(v, t, L1SPD, md), kMult[(int)mp(v, t, L1MUL, md)], mp(v, t, L1FAD, md), (int)vp(v, t, L1WAV), vp(v, t, L1SPH), (int)vp(v, t, L1MOD));
             md.dst[2] = (int)vp(v, t, L1DST) - 1; md.amt[2] = o1 * mp(v, t, L1DEP, md) / 64.0f;
+            // track setup modulation (Tonverk 11.1.13-18): key tracking and pitch bend are bipolar; velocity, aftertouch, mod wheel, breath move up from the knob value
+            if (t < 8) {
+                const float srcv[6] = {clampf((v.note - 60) / 60.0f, -1, 1), v.vel * 2.0f, ctl[t][0], ctl[t][1] * 2.0f, ctl[t][2] * 2.0f, ctl[t][3] * 2.0f};
+                for (int sI = 0; sI < 6; ++sI) {
+                    if (sI == 0 && v.sub >= 0) continue;                          // no key tracking on Subtracks
+                    const int b = KT1D + sI * 8;
+                    for (int k = 0; k < 4; ++k) { const int d = (int)vp(v, t, b + k) - 1; if (d < 0) continue; const float dep = vp(v, t, b + 4 + k); if (dep == 0) continue;
+                        md.dst[md.n] = d; md.amt[md.n] = srcv[sI] * dep / 64.0f; ++md.n; }
+                }
+            }
 
             const float hold = mp(v, t, AHLD, md) >= 126.5f ? -1.0f : knobTime(mp(v, t, AHLD, md));
             const float a = v.amp.run(m, sr, 0, knobTime(mp(v, t, AATK, md)), hold, knobTime(mp(v, t, ADEC, md)), mp(v, t, ASUS, md) / 127.0f, knobTime(mp(v, t, AREL, md)), ahd, v.gate);
@@ -654,6 +671,7 @@ struct Engine {
             const float pt = knobTime(vp(v, t, PTIM)) * 0.5f;
             v.pitch += (v.pitchTarget - v.pitch) * (1.0f - std::exp(-(float)m / sr / std::max(pt, 1e-4f)));
             float semis = mp(v, t, TUNE, md);
+            if (t < 8) semis += ctl[t][0] * pv(t, PBD);
             if (v.noteTransposes) semis += v.pitch - v.rootSemis + 12.0f * pv(t, OCT);
             if (v.mach == M_MULTI) {
                 const float dep = mp(v, t, VIBR, md) / 127.0f, hz = 0.5f * std::pow(24.0f, mp(v, t, VSPD, md) / 127.0f), fd = mp(v, t, VFAD, md);
@@ -707,8 +725,17 @@ struct Engine {
             const float hpHz = baseV <= 0.5f ? 0.0f : knobHz(baseV), lpHz = knobHz(baseV) * std::pow(2.0f, wid / 127.0f * 10.0f);
             const bool mfOn = hasMachFilter(v.mach);
             const float spr = isWtMachine(v.mach) ? 0.0f : mp(v, t, FSPR, md) / 64.0f;          // +-1 octave between left and right
+            // Digitakt II filter machines: 0 MULTI-MODE, 1 LOWPASS 4, 2 EQ, 3 COMB-, 4 COMB+, 5 LEGACY
+            const int fm = mfOn ? 0 : std::max(0, std::min(5, (int)vp(v, t, FMACH)));
+            const float eqGain = std::pow(10.0f, (mp(v, t, RESO, md) - 64.0f) / 63.0f * 18.0f / 20.0f) - 1.0f;   // EQ: RESO = GAIN (+-18 dB)
+            const float eqK = 1.0f / (0.4f * std::pow(30.0f, typ));                                                // EQ: TYPE = Q (0.4..12)
+            const float combFb = (fm == 3 ? -1.0f : 1.0f) * 0.97f * mp(v, t, RESO, md) / 127.0f;                // COMB: RESO = FDBK
+            const float combA = 1.0f - std::exp(-2.0f * kPi * std::min(knobHz(typ * 127.0f), sr * 0.45f) / sr);  // COMB: TYPE = LPF in the feedback
+            const float combD = clampf(sr / std::max(fq, 5.0f), 2.0f, (float)Voice::COMBN - 3.0f);
+            const float combNorm = 1.0f - 0.6f * std::fabs(combFb);
             for (int c = 0; c < 2; ++c) { const float sf = spr == 0 ? 1.0f : std::pow(2.0f, c == 0 ? -spr : spr);
-                if (!mfOn) { v.mm[c].set(fq * sf, sr, kRes); if (hpHz > 0) v.bwH[c].set(hpHz, sr, 1.414f); v.bwL[c].set(std::min(lpHz, sr * 0.45f), sr, 1.414f); } }
+                if (!mfOn) { v.mm[c].set(fq * sf, sr, fm == 2 ? eqK : kRes); if (fm == 1) v.ma[c].set(fq * sf, sr, 1.414f);
+                             if (hpHz > 0) v.bwH[c].set(hpHz, sr, 1.414f); v.bwL[c].set(std::min(lpHz, sr * 0.45f), sr, 1.414f); } }
             const bool bwLp = !mfOn && lpHz < 19000.0f;
             const float hpHzE = mfOn ? 0.0f : hpHz;
             // machine filter (Grainer, Stretcher): low shelf, high shelf, then one of 8 filter types; no envelope
@@ -959,7 +986,23 @@ struct Engine {
                     auto bw = [&](float z) { float l, b, h; if (hpHzE > 0) { v.bwH[c].tick(z, l, b, h); z = h; } if (bwLp) { v.bwL[c].tick(z, l, b, h); z = l; } return z; };
                     auto mmf = [&](float z) {
                         float l, b, h;
-                        if (!mfOn) { v.mm[c].tick(z, l, b, h); return typ < 0.5f ? l + (b - l) * typ * 2 : b + (h - b) * (typ - 0.5f) * 2; }
+                        if (!mfOn) {
+                            switch (fm) {
+                                case 1: { float l2, b2, h2; v.mm[c].tick(z, l, b, h); v.ma[c].tick(l, l2, b2, h2); return l2; }
+                                case 2: v.mm[c].tick(z, l, b, h); return z + eqGain * eqK * b;
+                                case 3: case 4: {
+                                    float rp = (float)v.combW - combD; if (rp < 0) rp += (float)Voice::COMBN;
+                                    int i0 = (int)rp; const float fr = rp - (float)i0; if (i0 >= Voice::COMBN) i0 -= Voice::COMBN; const int i1 = i0 + 1 >= Voice::COMBN ? 0 : i0 + 1;
+                                    float* cb = combOf(v, c); const float dl = cb[i0] + (cb[i1] - cb[i0]) * fr;
+                                    v.combLp[c] += combA * (dl - v.combLp[c]);
+                                    float y2 = z + combFb * v.combLp[c];
+                                    y2 = 1.5f * std::tanh(y2 / 1.5f);                     // keeps high FDBK from running away
+                                    cb[v.combW] = y2; if (c == 1) v.combW = v.combW + 1 >= Voice::COMBN ? 0 : v.combW + 1;
+                                    return y2 * combNorm; }
+                                case 5: v.mm[c].tick(z, l, b, h); return typ < 0.5f ? l : h;
+                                default: v.mm[c].tick(z, l, b, h); return typ < 0.5f ? l + (b - l) * typ * 2 : b + (h - b) * (typ - 0.5f) * 2;
+                            }
+                        }
                         if (shelvesOn) z = v.shHi[c].tick(v.shLo[c].tick(z));
                         float l2, b2, h2;
                         switch (mtyp) {
@@ -1055,7 +1098,7 @@ struct Engine {
 
     // ---------------- block ----------------
     struct HostInfo { bool playing = false; double ppq = 0; double bpm = 120; };
-    struct MidiEv { int off; int type; int ch; int note; float vel; }; // type 1 on, 0 off
+    struct MidiEv { int off; int type; int ch; int note; float vel; }; // type 1 on, 0 off, 2 pitch bend (vel -1..1), 3 CC (note = CC number, vel 0..1), 4 channel aftertouch
 
     const Step& laneStep(int t, int sub, long long k) const { const int L = std::max<int>(1, pat.t[t].length); return sub < 0 ? pat.t[t].steps[k % L] : pat.sub[t][sub][k % L]; }
     // Euclidean mode: which steps the two generators fill (cached per track)
@@ -1250,7 +1293,11 @@ struct Engine {
             while (mi < nMidi && midi[mi].off <= cur) {
                 const MidiEv& m = midi[mi++]; const int t = m.ch - 1;
                 if (t < 0 || t >= 8) continue;
-                if (m.type == 1) liveNoteOn(t, m.note, m.vel); else liveNoteOff(t, m.note);
+                if (m.type == 1) liveNoteOn(t, m.note, m.vel); else if (m.type == 0) liveNoteOff(t, m.note);
+                else if (m.type == 2) ctl[t][0] = clampf(m.vel, -1, 1);
+                else if (m.type == 4) ctl[t][1] = clampf(m.vel, 0, 1);
+                else if (m.type == 3 && m.note == 1) ctl[t][2] = clampf(m.vel, 0, 1);
+                else if (m.type == 3 && m.note == 2) ctl[t][3] = clampf(m.vel, 0, 1);
             }
             for (int t = 0; t < 8; ++t) { auto& a = arp[t]; if (!a.run) continue;
                 if (!arpOn(t)) { a.run = false; a.n = 0; continue; }

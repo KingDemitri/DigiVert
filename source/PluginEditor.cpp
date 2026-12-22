@@ -239,6 +239,7 @@ const char* DigivertEditor::subTitle(int i) const {
 int DigivertEditor::numSub() const { int n = 0; for (int i = 0; i < 5; ++i) if (subTitle(i)) ++n; return std::max(1, n); }
 int DigivertEditor::knobParam(int i) const {
     const auto kind = kindOf(track);
+    if (ctlPageVisible()) return KT1D + ctlSrc * 8 + i;
     if (kind != TK_AUDIO && page == 0 && std::min(sub, numSub() - 1) == 1) return kPages[0][2].knob[i];   // EUCLID works on bus/send/mix tracks too (their trigs restart LFOs)
     if (kind != TK_AUDIO && (page == 1 || page == 2 || page == 3 || page == 0)) { if (page == 0 && i < 4) return kPages[0][0].knob[i]; return -1; }
     if (kind == TK_MIX && page == 4 && sub == 2) { static const int m[8] = {MOVD, -1, -1, -1, -1, -1, FX1T, -1}; return m[i]; }
@@ -409,6 +410,10 @@ juce::String DigivertEditor::fmtParam(int p, float v) const {
         case XL1MUL: case XL2MUL: return juce::String(kMult[juce::jlimit(0, 11, iv)]);
         case XL1WAV: case XL2WAV: return kWaveNames[juce::jlimit(0, 6, iv)];
         case XL1MOD: case XL2MOD: return kLfoModeNames[juce::jlimit(0, 4, iv)];
+        case FMACH: { static const char* fn[6] = {"MULTI-MODE", "LOWPASS 4", "EQ", "COMB-", "COMB+", "LEGACY"}; return fn[juce::jlimit(0, 5, iv)]; }
+        case PBD: return juce::String(iv) + " st";
+        case KT1D: case KT2D: case KT3D: case KT4D: case VM1D: case VM2D: case VM3D: case VM4D: case PB1D: case PB2D: case PB3D: case PB4D:
+        case AT1D: case AT2D: case AT3D: case AT4D: case MW1D: case MW2D: case MW3D: case MW4D: case BC1D: case BC2D: case BC3D: case BC4D:
         case L1DST: case L2DST: case MDST: return iv <= 0 ? juce::String("NONE") : juce::String(kPageNames[kParams[iv - 1].page]) + ":" + kParams[iv - 1].name;
         case L1WAV: case L2WAV: return kWaveNames[juce::jlimit(0, 6, iv)];
         case L1MOD: case L2MOD: return kLfoModeNames[juce::jlimit(0, 4, iv)];
@@ -487,6 +492,16 @@ void DigivertEditor::refreshKnobs() {
         if (p < 0) { k.name = {}; k.set = nullptr; k.setTooltip({}); k.repaint(); continue; }
         k.lo = kParams[p].lo; k.hi = kParams[p].hi; k.def = Engine::defVal(track, p); k.discrete = kParams[p].discrete; k.name = kParams[p].name; k.snap = (p == DENS || p == GSIZ) ? 16.0f : 0.0f;
         juce::String tip = kParams[p].help;
+        if ((p == RESO || p == FTYP) && track < 8) {   // the filter machine renames these two knobs
+            const int fm = (int)proc.getParam(track, FMACH);
+            static const char* rn[6] = {"RESO", "RESO", "GAIN", "FDBK", "FDBK", "RESO"}; static const char* tn[6] = {"TYPE", "", "Q", "LPF", "LPF", "LP/HP"};
+            k.name = p == RESO ? rn[fm] : tn[fm];
+            if (k.name.isEmpty()) { k.set = nullptr; k.setTooltip({}); k.repaint(); continue; }
+            if (fm == 2) tip = p == RESO ? "EQ gain: boost (right) or cut (left) around FREQ, up to 18 dB." : "EQ Q: higher = narrower band.";
+            if (fm == 3 || fm == 4) tip = p == RESO ? "Comb feedback: how strongly the tuned resonance rings. Can get loud on COMB+." : "Low-pass filter inside the comb's feedback: lower = darker, softer ringing.";
+            if (fm == 5 && p == FTYP) tip = "Legacy filter: left half = low-pass, right half = high-pass.";
+        }
+        if (p >= KT1D && p <= BC4A) { static const char* sn[6] = {"KEY", "VEL", "BEND", "AFTERT", "MODWH", "BREATH"}; k.name = juce::String(sn[(p - KT1D) / 8]) + " " + kParams[p].name; }
         if (p >= F1A && p <= F2H) {
             const int slot = p >= F2A ? 1 : 0, type = (int)proc.getParam(track, slot ? FX2T : FX1T), idx = p - (slot ? F2A : F1A);
             k.name = kFx[type].knob[idx]; if (type == FX_COMP && idx == 5 && (kindOf(track) == TK_AUDIO || kindOf(track) == TK_SEND)) k.name = {};
@@ -582,7 +597,7 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
     auto& e = ed; auto& pr = e.proc;
     g.fillAll(pal::bg);
     g.setColour(pal::accent); g.setFont(juce::FontOptions(30.0f, juce::Font::bold)); g.drawText("DIGIVERT", 14, 10, 220, 40, juce::Justification::centredLeft);
-    g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("stage 5 build", 196, 22, 140, 20, juce::Justification::centredLeft);
+    g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("stage 5.1 build", 196, 22, 140, 20, juce::Justification::centredLeft);
     {   // what's playing: pattern / chain / song position
         juce::String ms; const int md = pr.mode();
         if (md == DigivertProcessor::MODE_SONG) { const int r = pr.songRow(); ms = "SONG " + juce::String(pr.curSong + 1) + (pr.engine.songEnded.load() ? "  END" : r >= 0 ? "  ROW " + juce::String(r + 1) + "/" + juce::String((int)pr.songs[pr.curSong].rows.size()) : juce::String()); }
@@ -677,7 +692,7 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
     // step editor title
     if (e.stepSel >= 0) { g.setColour(pal::sel); g.setFont(juce::FontOptions(14.0f, juce::Font::bold));
         g.drawText("STEP " + juce::String(e.stepSel + 1) + " selected: the knobs above now set LOCKS for this step", 230, 402, 900, 18, juce::Justification::centredLeft); }
-    else if (e.pulseSlot() < 0 && !e.arpEditorVisible()) { g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("Right-click a step to select it and lock settings for that step.", 230, 402, 900, 18, juce::Justification::centredLeft); }
+    else if (e.pulseSlot() < 0 && !e.arpEditorVisible() && !e.ctlPageVisible()) { g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("Right-click a step to select it and lock settings for that step.", 230, 402, 900, 18, juce::Justification::centredLeft); }
     // sequencer header
     const auto& ts = pr.uiPat.t[e.track];
     g.setColour(pal::text); g.setFont(juce::FontOptions(15.0f, juce::Font::bold));
@@ -704,6 +719,15 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
         if (inRange && (st.cond || st.rtrg || st.micro)) { g.setColour(pal::bg.withAlpha(0.8f)); g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
             g.drawText(juce::String(st.cond ? "C" : "") + (st.rtrg ? "R" : "") + (st.micro ? "u" : ""), r.reduced(4).toNearestInt(), juce::Justification::bottomLeft); }
         g.setColour(s % 4 == 0 ? pal::text : pal::dim); g.setFont(juce::FontOptions(11.0f)); g.drawText(juce::String(idx + 1), r.translated(0, 66).withHeight(14).toNearestInt(), juce::Justification::centred);
+    }
+    if (e.ctlPageVisible()) {
+        static const char* sn[6] = {"KEY TRACKING", "VELOCITY", "PITCH BEND", "AFTERTOUCH", "MOD WHEEL", "BREATH"};
+        for (int i = 0; i < 6; ++i) { const auto r = e.ctlSrcRect(i).toFloat(); bool used = false; for (int k = 0; k < 4; ++k) used |= e.proc.getParam(e.track, KT1D + i * 8 + k) > 0.5f && std::fabs(e.proc.getParam(e.track, KT1A + i * 8 + k)) > 0.5f;
+            g.setColour(i == e.ctlSrc ? pal::accent : pal::panel2); g.fillRoundedRectangle(r, 5);
+            g.setColour(i == e.ctlSrc ? pal::bg : used ? pal::text : pal::dim); g.setFont(juce::FontOptions(13.0f, juce::Font::bold)); g.drawText(sn[i], r.toNearestInt(), juce::Justification::centred);
+            if (used && i != e.ctlSrc) { g.setColour(pal::play); g.fillEllipse(r.getRight() - 12, r.getY() + 5, 6, 6); } }
+        g.setColour(pal::dim); g.setFont(juce::FontOptions(13.0f));
+        g.drawFittedText("Pick a source above. DEST 1-4 choose the parameters it moves, DEP 1-4 how far (either way). Key tracking is centred on middle C (C5 in FL). Pitch bend also bends the pitch by PB.DEP (SETUP 2).", 230, 446, 958, 36, juce::Justification::topLeft, 2);
     }
     if (e.arpEditorVisible()) {
         const int alen = juce::jlimit(1, 16, (int)e.proc.getParam(e.track, ALEN)), mutes = (int)e.proc.getParam(e.track, AMSK);
@@ -742,6 +766,7 @@ void DigivertEditor::Content::mouseDown(const juce::MouseEvent& ev) {
     e.proc.noteUserActivity();
     for (int t = 0; t < NUM_TRACKS; ++t) if (e.muteRect(t).contains(p)) { e.proc.toggleMute(t); repaint(); return; }
     for (int t = 0; t < NUM_TRACKS; ++t) if (e.trackRect(t).contains(p)) { e.selectTrack(t); return; }
+    if (e.ctlPageVisible()) for (int i = 0; i < 6; ++i) if (e.ctlSrcRect(i).contains(p)) { e.ctlSrc = i; e.refreshKnobs(); repaint(); return; }
     if (e.arpEditorVisible()) for (int i = 0; i < 16; ++i) if (e.arpRect(i).contains(p)) {
         if (ev.mods.isPopupMenu()) { const int m = (int)e.proc.getParam(e.track, AMSK) ^ (1 << i); e.proc.setParam(e.track, AMSK, (float)m); }
         else { e.arpDrag = i; mouseDrag(ev); }
@@ -763,6 +788,11 @@ void DigivertEditor::Content::mouseDown(const juce::MouseEvent& ev) {
         uint8_t& lv = e.proc.uiPat.t[e.track].pulse[sl][i];
         lv = ev.mods.isPopupMenu() ? 0 : (lv > 0 ? 0 : 127); if (!ev.mods.isPopupMenu() && lv > 0) e.pgDrag = i;
         e.proc.patternChanged(); repaint(); return; }
+    for (int i = 0; i < 7; ++i) if (e.pageTabRect(i).contains(p) && ev.mods.isPopupMenu()) {
+        juce::PopupMenu m; m.addItem(1, "Recall this page from MEMORIZE", e.proc.hasMemo());
+        m.showMenuAsync(juce::PopupMenu::Options(), [safe = juce::Component::SafePointer<DigivertEditor>(&e), i](int r) {
+            if (safe && r == 1) { safe->proc.recallPage(safe->track, i); safe->refreshKnobs(); safe->content.repaint(); } });
+        return; }
     for (int i = 0; i < 7; ++i) if (e.pageTabRect(i).contains(p)) { if (e.page == i) e.sub = (e.sub + 1) % e.numSub(); else { e.page = i; e.sub = 0; } e.refreshKnobs(); repaint(); return; }
     for (int i = 0; i < e.numSub(); ++i) if (e.subTabRect(i).contains(p)) { e.sub = i; e.refreshKnobs(); repaint(); return; }
     const int pages = (e.proc.uiPat.t[e.track].length + 15) / 16;

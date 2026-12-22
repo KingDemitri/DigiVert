@@ -299,7 +299,9 @@ int main(int argc, char** argv) {
         CHECK(ed->eucPageVisible() && ed->knobParam(0) == dv::EUC, "TRIG > EUCLID page");
         ed->bakeEuclid(); CHECK((int)p->getParam(0, dv::EUC) == 0 && p->uiPat.t[0].steps[0].kind == 1, "MAKE TRIGS turns the euclidean pattern into normal trigs");
         ed->selectTrackPublic(9); ed->setPage(0, 1); CHECK(ed->numSub() == 2 && ed->knobParam(1) == dv::PL1, "bus tracks get the EUCLID page too");
-        ed->selectTrackPublic(0);
+        ed->selectTrackPublic(0); ed->setPage(6, 2); p->setParam(0, dv::MW1D, (float)(dv::FREQ + 1)); p->setParam(0, dv::MW1A, 40); ed->ctlSrc = 4; ed->setPage(6, 2); shot("setup_controls.png");
+        CHECK(ed->ctlPageVisible() && ed->knobParam(0) == dv::MW1D, "SETUP > CONTROLS shows the chosen source's destinations");
+        ed->ctlSrc = 0; p->setParam(0, dv::FMACH, 4); ed->setPage(2, 0); shot("fltr_comb.png"); p->setParam(0, dv::FMACH, 0); ed->setPage(0, 0);
         { ed->showPanel(0); auto* ap = ed->panel(); const auto pr = ap->padRect(4).toFloat();
           click(*edp, {230.0f + pr.getCentreX(), 62.0f + pr.getCentreY()}); MessageManager::getInstance()->runDispatchLoopUntil(50);
           CHECK(p->cuedSlot() == 4 || p->activeSlot() == 4, "a real click on pattern pad A05 picks it");
@@ -444,6 +446,61 @@ int main(int argc, char** argv) {
             auto dirAs = File::getSpecialLocation(File::userDocumentsDirectory).getChildFile("Digivert").getChildFile("Auto Sampler").getChildFile("DV Test Sampler");
             CHECK(dirAs.getChildFile("DV Test Sampler.sfz").existsAsFile() && dirAs.findChildFiles(File::findFiles, false, "*.wav").size() == 6, "WAVs and an SFZ are saved");
             dirAs.deleteRecursively(); }
+    }
+
+    // ---- track setup modulation (key tracking, velocity, pitch bend, aftertouch, mod wheel, breath) and Digitakt II filter machines
+    {
+        Head hs; hs.playing = false;
+        auto mk = [&] { auto r = std::make_unique<DigivertProcessor>(); r->setPlayHead(&hs); r->prepareToPlay(48000, 512);
+            for (int t = 1; t < 16; ++t) if (t < 8) r->setParam(t, dv::LEVEL, 0);
+            r->setParam(0, dv::MACH, dv::M_WAVEFINDER); r->setParam(0, dv::WT1, 1); r->setParam(0, dv::O1PS, 0); r->setParam(0, dv::O2LV, 0); r->setParam(0, dv::POLY, 1);
+            r->setParam(0, dv::ASUS, 127); return r; };
+        auto rmsOf = [](const AudioBuffer<float>& b, int a, int n) { double ss = 0; for (int i = a; i < a + n; ++i) ss += (double)b.getSample(0, i) * b.getSample(0, i); return std::sqrt(ss / n); };
+        {   auto r = mk(); MidiBuffer m; m.addEvent(MidiMessage::noteOn(1, 69, 0.8f), 0); auto c0 = capture(*r, hs, 0.5, &m); const double f0 = peakFreq(c0, 48000, 12000, 12000);
+            auto r2 = mk(); MidiBuffer m2; m2.addEvent(MidiMessage::pitchWheel(1, 16383), 0); m2.addEvent(MidiMessage::noteOn(1, 69, 0.8f), 1); auto c1 = capture(*r2, hs, 0.5, &m2); const double f1 = peakFreq(c1, 48000, 12000, 12000);
+            std::printf("  pitch bend: %.1f Hz -> %.1f Hz\n", f0, f1);
+            CHECK(std::fabs(f0 - 440) < 4 && std::fabs(f1 - 493.9) < 5, "FL's pitch bend bends the note 2 semitones (PB.DEP)"); }
+        {   auto r = mk(); r->setParam(0, dv::O1PS, 64); r->setParam(0, dv::FREQ, 30); r->setParam(0, dv::MW1D, (float)(dv::FREQ + 1)); r->setParam(0, dv::MW1A, 63);
+            MidiBuffer m; m.addEvent(MidiMessage::noteOn(1, 48, 0.8f), 0); auto c0 = capture(*r, hs, 0.4, &m);
+            auto r2 = mk(); r2->setParam(0, dv::O1PS, 64); r2->setParam(0, dv::FREQ, 30); r2->setParam(0, dv::MW1D, (float)(dv::FREQ + 1)); r2->setParam(0, dv::MW1A, 63);
+            MidiBuffer m2; m2.addEvent(MidiMessage::controllerEvent(1, 1, 127), 0); m2.addEvent(MidiMessage::noteOn(1, 48, 0.8f), 1); auto c1 = capture(*r2, hs, 0.4, &m2);
+            const double a = rmsOf(c0, 9600, 9600), b = rmsOf(c1, 9600, 9600); std::printf("  mod wheel on cutoff: %.4f -> %.4f\n", a, b);
+            CHECK(b > a * 2, "the mod wheel opens the filter when it's assigned to FREQ"); }
+        {   auto r = mk(); r->setParam(0, dv::KT1D, (float)(dv::VOL + 1)); r->setParam(0, dv::KT1A, -63);   // higher notes quieter
+            MidiBuffer m; m.addEvent(MidiMessage::noteOn(1, 36, 0.8f), 0); auto lo = capture(*r, hs, 0.3, &m);
+            auto r2 = mk(); r2->setParam(0, dv::KT1D, (float)(dv::VOL + 1)); r2->setParam(0, dv::KT1A, -63);
+            MidiBuffer m2; m2.addEvent(MidiMessage::noteOn(1, 84, 0.8f), 0); auto hi = capture(*r2, hs, 0.3, &m2);
+            const double a = rmsOf(lo, 4800, 4800), b = rmsOf(hi, 4800, 4800); std::printf("  key tracking on VOL (negative): C2 %.4f, C6 %.4f\n", a, b);
+            CHECK(a > b * 1.5, "key tracking moves a parameter with the note"); }
+        {   auto r = mk(); r->setParam(0, dv::VM1D, (float)(dv::FREQ + 1)); r->setParam(0, dv::VM1A, 63); r->setParam(0, dv::O1PS, 64); r->setParam(0, dv::FREQ, 20);
+            MidiBuffer m; m.addEvent(MidiMessage::noteOn(1, 48, 0.1f), 0); auto soft = capture(*r, hs, 0.3, &m);
+            MidiBuffer m2; m2.addEvent(MidiMessage::noteOff(1, 48), 0); capture(*r, hs, 0.5, &m2);
+            MidiBuffer m3; m3.addEvent(MidiMessage::noteOn(1, 48, 1.0f), 0); auto hard = capture(*r, hs, 0.3, &m3);
+            const double a = rmsOf(soft, 4800, 4800) / 0.1, b = rmsOf(hard, 4800, 4800);   // (velocity also sets the level: compare per unit)
+            std::printf("  velocity mod on cutoff: soft %.4f/vel, hard %.4f/vel\n", a, b);
+            CHECK(b > a * 1.5, "velocity modulation opens the filter on harder notes");
+            CHECK(dv::perSub(dv::VM1D) && !dv::perSub(dv::KT1D), "velocity mod is set per subtrack, key tracking per track"); }
+        // filter machines: each one plays, none runs away even at full resonance / feedback on noise-like material
+        double lv[6] = {}; bool ok = true;
+        for (int fm = 0; fm < 6; ++fm) for (int hot = 0; hot < 2; ++hot) {
+            auto r = std::make_unique<DigivertProcessor>(); r->setPlayHead(&hs); r->prepareToPlay(48000, 512);
+            r->setParam(1, dv::FMACH, (float)fm); r->setParam(1, dv::FREQ, 70); r->setParam(1, dv::RESO, hot ? 127.0f : 64.0f); r->setParam(1, dv::FTYP, 90); r->setParam(1, dv::ASUS, 127);
+            MidiBuffer m; m.addEvent(MidiMessage::noteOn(2, 60, 1.0f), 0); auto c = capture(*r, hs, 1.0, &m);
+            float pk = 0; bool fin = true; for (int i = 0; i < c.getNumSamples(); ++i) { const float x = c.getSample(0, i); if (!std::isfinite(x)) fin = false; pk = std::max(pk, std::fabs(x)); }
+            if (!fin || pk > 4.0f || pk < 1e-4f) ok = false;
+            if (!hot) lv[fm] = rmsOf(c, 0, 24000);
+            std::printf("  filter machine %d %s: peak %.3f\n", fm, hot ? "full reso" : "half reso", pk);
+        }
+        CHECK(ok, "all six filter machines play, stay finite and stay under +12 dBFS at full resonance/feedback");
+        CHECK(std::fabs(lv[2] - lv[0]) > 1e-4 && std::fabs(lv[3] - lv[4]) > 1e-4, "the filter machines sound different from each other");
+        // MEMORIZE snapshots are saved with the project
+        {   auto r = std::make_unique<DigivertProcessor>(); r->setPlayHead(&hs); r->prepareToPlay(48000, 512);
+            r->setParam(0, dv::TUNE, 4); r->memorizePattern(); r->setParam(0, dv::TUNE, -9); r->setParam(0, dv::FREQ, 11);
+            MemoryBlock mb; r->getStateInformation(mb);
+            auto q = std::make_unique<DigivertProcessor>(); q->setPlayHead(&hs); q->prepareToPlay(48000, 512); q->setStateInformation(mb.getData(), (int)mb.getSize());
+            CHECK(q->hasMemo(), "the MEMORIZE snapshot reopens with the project");
+            q->recallPage(0, dv::PG_SRC); CHECK(std::fabs(q->getParam(0, dv::TUNE) - 4) < 1e-4f && std::fabs(q->getParam(0, dv::FREQ) - 11) < 1e-4f, "recalling one page only restores that page");
+            q->recallPattern(); CHECK(std::fabs(q->getParam(0, dv::FREQ) - 127) < 1e-4f, "RECALL restores the whole pattern"); }
     }
     // every parameter has help text
     int missing = 0; for (int k = 0; k < dv::NUM_P; ++k) if ((k < dv::F1A || k > dv::F2H) && String(dv::kParams[k].help).isEmpty()) { std::printf("  no help: %s\n", dv::kParams[k].id); ++missing; }

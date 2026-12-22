@@ -94,6 +94,27 @@ void DigivertProcessor::recallPattern() {
     if (auto m = memo[uiSlot]) { applySlotLive(m.get(), true); engine.setSlot(uiSlot, m); noteUserActivity(); }
 }
 
+// Tonverk: hold a page key + NO recalls that page's settings from the snapshot
+void DigivertProcessor::recallPage(int t, int page) {
+    const juce::ScopedLock l(stateLock);
+    const auto m = memo[uiSlot]; if (!m || t < 0 || t >= NUM_TRACKS) return;
+    for (int p = 0; p < NUM_P; ++p) {
+        if (kParams[p].page != page || p == LEVEL) continue;
+        engine.base[t][p].store(m->kit.base[t][p]);
+        if (t < 8) for (int sb = 0; sb < NUM_SUB; ++sb) engine.subBase[t][sb][p].store(m->kit.sub[t][sb][p]);
+    }
+    noteUserActivity();
+}
+
+juce::String DigivertProcessor::asEstimate() const {
+    int n = 0; for (int k = juce::jlimit(0, 127, as.lo); k <= juce::jlimit(0, 127, as.hi); k += juce::jlimit(1, 24, as.every)) ++n;
+    n *= juce::jlimit(1, 8, as.vels);
+    const double per = as.lenSec + as.relSec + as.latMs / 1000.0 + 0.1, secs = n * per;
+    const double mb = n * (as.lenSec + as.relSec) * (getSampleRate() > 0 ? getSampleRate() : 48000.0) * 2 * 3 / 1048576.0;
+    const int si = (int)std::ceil(secs);
+    return juce::String(n) + " notes, about " + (si >= 60 ? juce::String(si / 60) + " min " : juce::String()) + juce::String(si % 60) + " s, " + juce::String(mb, mb < 10 ? 1 : 0) + " MB";
+}
+
 // ---------------- chain / song ----------------
 void DigivertProcessor::setMode(int m) {
     uiMode = juce::jlimit(0, 2, m);

@@ -43,6 +43,14 @@ enum P : int {
     ARPM, ASPD, ARNG, ANLN, ALEN,
     AO1, AO2, AO3, AO4, AO5, AO6, AO7, AO8, AO9, AO10, AO11, AO12, AO13, AO14, AO15, AO16, AMSK,
     EUC, PL1, PL2, EOP, RO1, RO2, TRO,
+    // after stage 5 (appended): Digitakt II filter machines; Tonverk track setup modulation (11.1.12-11.1.18)
+    FMACH, PBD,
+    KT1D, KT2D, KT3D, KT4D, KT1A, KT2A, KT3A, KT4A,
+    VM1D, VM2D, VM3D, VM4D, VM1A, VM2A, VM3A, VM4A,
+    PB1D, PB2D, PB3D, PB4D, PB1A, PB2A, PB3A, PB4A,
+    AT1D, AT2D, AT3D, AT4D, AT1A, AT2A, AT3A, AT4A,
+    MW1D, MW2D, MW3D, MW4D, MW1A, MW2A, MW3A, MW4A,
+    BC1D, BC2D, BC3D, BC4D, BC1A, BC2A, BC3A, BC4A,
     NUM_P
 };
 
@@ -179,7 +187,7 @@ inline const ParamDef kParams[NUM_P] = {
     {"o1al","A.LEV",-64,63,0,PG_SRC,false,"How much the animation moves this oscillator's level (negative turns it down instead of up)."},
     {"o1ap","A.POS",-64,63,0,PG_SRC,false,"How much the animation moves the wavetable position. 0 = only POS plays; positive adds the movement to POS, negative subtracts it."},
     {"o1an","ANIM",0,11,0,PG_SRC,true,"Animation shape: the built-in modulator that moves position and level. Five one-shots that restart on every note (exp down, ramp down, triangle, ramp up, exp up), four tempo-synced loops (ramp down, triangle, square, ramp up), smooth random, sample and hold, or the waveform of the other oscillator's table played slowly as a loop."},
-    {"o2dt","DTUN",-12,12,0,PG_SRC,false,"Detune of oscillator 2 against oscillator 1, in semitones (fine values in between are allowed: drag with Shift)."},
+    {"o2dt","DTUN",-24,24,0,PG_SRC,false,"Detune of oscillator 2 against oscillator 1, in semitones (e.g. +7 = a fifth, +19 = a fifth an octave up, 0.15 = 15 cents for beating) (fine values in between are allowed: drag with Shift)."},
     {"o2lv","LEV",0,127,0,PG_SRC,false,"Level of oscillator 2 (0 = off)."},
     {"o2ps","POS",0,127,0,PG_SRC,false,"Wavetable position of oscillator 2."},
     {"wt2","TABLE",0,127,2,PG_SRC,true,"Which wavetable oscillator 2 plays (0 = off). Can be locked per step."},
@@ -247,6 +255,56 @@ inline const ParamDef kParams[NUM_P] = {
     {"ro1","RO1",-64,63,0,PG_TRIG,true,"Rotates generator 1's trigs later (positive) or earlier (negative)."},
     {"ro2","RO2",-64,63,0,PG_TRIG,true,"Rotates generator 2's trigs."},
     {"tro","TRO",-64,63,0,PG_TRIG,true,"Track rotation: rotates the combined trigs of both generators."},
+    {"fmach","FILTER",0,5,0,PG_FLTR,true,"Filter machine (Digitakt II): MULTI-MODE (low-pass to band-pass to high-pass), LOWPASS 4 (24 dB), EQ (a bell: RESO becomes GAIN, TYPE becomes Q), COMB- (hollow, tube-like), COMB+ (string-like; RESO becomes FDBK, TYPE becomes LPF in the feedback; can get loud), LEGACY (Digitakt I style: TYPE picks low-pass or high-pass)."},
+    {"pbd","PB.DEP",0,24,2,PG_SETUP,true,"Pitch bend depth: how many semitones FL's pitch bend moves the pitch either way."},
+    {"kt1d","DEST1",0,NUM_P,0,PG_SETUP,true,"KEY TRACKING: parameter 1 it moves (OFF = none). Key tracking: moves the chosen parameter with the note played, centred on middle C (C5 in FL). Positive = up for higher notes, down for lower. Not on Subtracks."},
+    {"kt2d","DEST2",0,NUM_P,0,PG_SETUP,true,"KEY TRACKING: parameter 2 it moves (OFF = none). Key tracking: moves the chosen parameter with the note played, centred on middle C (C5 in FL). Positive = up for higher notes, down for lower. Not on Subtracks."},
+    {"kt3d","DEST3",0,NUM_P,0,PG_SETUP,true,"KEY TRACKING: parameter 3 it moves (OFF = none). Key tracking: moves the chosen parameter with the note played, centred on middle C (C5 in FL). Positive = up for higher notes, down for lower. Not on Subtracks."},
+    {"kt4d","DEST4",0,NUM_P,0,PG_SETUP,true,"KEY TRACKING: parameter 4 it moves (OFF = none). Key tracking: moves the chosen parameter with the note played, centred on middle C (C5 in FL). Positive = up for higher notes, down for lower. Not on Subtracks."},
+    {"kt1a","DEP1",-64,63,0,PG_SETUP,false,"KEY TRACKING: how far parameter 1 moves, either way. Key tracking: moves the chosen parameter with the note played, centred on middle C (C5 in FL). Positive = up for higher notes, down for lower. Not on Subtracks."},
+    {"kt2a","DEP2",-64,63,0,PG_SETUP,false,"KEY TRACKING: how far parameter 2 moves, either way. Key tracking: moves the chosen parameter with the note played, centred on middle C (C5 in FL). Positive = up for higher notes, down for lower. Not on Subtracks."},
+    {"kt3a","DEP3",-64,63,0,PG_SETUP,false,"KEY TRACKING: how far parameter 3 moves, either way. Key tracking: moves the chosen parameter with the note played, centred on middle C (C5 in FL). Positive = up for higher notes, down for lower. Not on Subtracks."},
+    {"kt4a","DEP4",-64,63,0,PG_SETUP,false,"KEY TRACKING: how far parameter 4 moves, either way. Key tracking: moves the chosen parameter with the note played, centred on middle C (C5 in FL). Positive = up for higher notes, down for lower. Not on Subtracks."},
+    {"vm1d","DEST1",0,NUM_P,0,PG_SETUP,true,"VELOCITY: parameter 1 it moves (OFF = none). Velocity modulation: moves the chosen parameter with how hard the note is played (the trig's VEL, or the velocity from FL). On Subtracks each subtrack has its own."},
+    {"vm2d","DEST2",0,NUM_P,0,PG_SETUP,true,"VELOCITY: parameter 2 it moves (OFF = none). Velocity modulation: moves the chosen parameter with how hard the note is played (the trig's VEL, or the velocity from FL). On Subtracks each subtrack has its own."},
+    {"vm3d","DEST3",0,NUM_P,0,PG_SETUP,true,"VELOCITY: parameter 3 it moves (OFF = none). Velocity modulation: moves the chosen parameter with how hard the note is played (the trig's VEL, or the velocity from FL). On Subtracks each subtrack has its own."},
+    {"vm4d","DEST4",0,NUM_P,0,PG_SETUP,true,"VELOCITY: parameter 4 it moves (OFF = none). Velocity modulation: moves the chosen parameter with how hard the note is played (the trig's VEL, or the velocity from FL). On Subtracks each subtrack has its own."},
+    {"vm1a","DEP1",-64,63,0,PG_SETUP,false,"VELOCITY: how far parameter 1 moves, either way. Velocity modulation: moves the chosen parameter with how hard the note is played (the trig's VEL, or the velocity from FL). On Subtracks each subtrack has its own."},
+    {"vm2a","DEP2",-64,63,0,PG_SETUP,false,"VELOCITY: how far parameter 2 moves, either way. Velocity modulation: moves the chosen parameter with how hard the note is played (the trig's VEL, or the velocity from FL). On Subtracks each subtrack has its own."},
+    {"vm3a","DEP3",-64,63,0,PG_SETUP,false,"VELOCITY: how far parameter 3 moves, either way. Velocity modulation: moves the chosen parameter with how hard the note is played (the trig's VEL, or the velocity from FL). On Subtracks each subtrack has its own."},
+    {"vm4a","DEP4",-64,63,0,PG_SETUP,false,"VELOCITY: how far parameter 4 moves, either way. Velocity modulation: moves the chosen parameter with how hard the note is played (the trig's VEL, or the velocity from FL). On Subtracks each subtrack has its own."},
+    {"pb1d","DEST1",0,NUM_P,0,PG_SETUP,true,"PITCH BEND: parameter 1 it moves (OFF = none). Pitch bend: moves the chosen parameter with FL's pitch bend (up and down)."},
+    {"pb2d","DEST2",0,NUM_P,0,PG_SETUP,true,"PITCH BEND: parameter 2 it moves (OFF = none). Pitch bend: moves the chosen parameter with FL's pitch bend (up and down)."},
+    {"pb3d","DEST3",0,NUM_P,0,PG_SETUP,true,"PITCH BEND: parameter 3 it moves (OFF = none). Pitch bend: moves the chosen parameter with FL's pitch bend (up and down)."},
+    {"pb4d","DEST4",0,NUM_P,0,PG_SETUP,true,"PITCH BEND: parameter 4 it moves (OFF = none). Pitch bend: moves the chosen parameter with FL's pitch bend (up and down)."},
+    {"pb1a","DEP1",-64,63,0,PG_SETUP,false,"PITCH BEND: how far parameter 1 moves, either way. Pitch bend: moves the chosen parameter with FL's pitch bend (up and down)."},
+    {"pb2a","DEP2",-64,63,0,PG_SETUP,false,"PITCH BEND: how far parameter 2 moves, either way. Pitch bend: moves the chosen parameter with FL's pitch bend (up and down)."},
+    {"pb3a","DEP3",-64,63,0,PG_SETUP,false,"PITCH BEND: how far parameter 3 moves, either way. Pitch bend: moves the chosen parameter with FL's pitch bend (up and down)."},
+    {"pb4a","DEP4",-64,63,0,PG_SETUP,false,"PITCH BEND: how far parameter 4 moves, either way. Pitch bend: moves the chosen parameter with FL's pitch bend (up and down)."},
+    {"at1d","DEST1",0,NUM_P,0,PG_SETUP,true,"AFTERTOUCH: parameter 1 it moves (OFF = none). Aftertouch (channel pressure) from FL moves the chosen parameter."},
+    {"at2d","DEST2",0,NUM_P,0,PG_SETUP,true,"AFTERTOUCH: parameter 2 it moves (OFF = none). Aftertouch (channel pressure) from FL moves the chosen parameter."},
+    {"at3d","DEST3",0,NUM_P,0,PG_SETUP,true,"AFTERTOUCH: parameter 3 it moves (OFF = none). Aftertouch (channel pressure) from FL moves the chosen parameter."},
+    {"at4d","DEST4",0,NUM_P,0,PG_SETUP,true,"AFTERTOUCH: parameter 4 it moves (OFF = none). Aftertouch (channel pressure) from FL moves the chosen parameter."},
+    {"at1a","DEP1",-64,63,0,PG_SETUP,false,"AFTERTOUCH: how far parameter 1 moves, either way. Aftertouch (channel pressure) from FL moves the chosen parameter."},
+    {"at2a","DEP2",-64,63,0,PG_SETUP,false,"AFTERTOUCH: how far parameter 2 moves, either way. Aftertouch (channel pressure) from FL moves the chosen parameter."},
+    {"at3a","DEP3",-64,63,0,PG_SETUP,false,"AFTERTOUCH: how far parameter 3 moves, either way. Aftertouch (channel pressure) from FL moves the chosen parameter."},
+    {"at4a","DEP4",-64,63,0,PG_SETUP,false,"AFTERTOUCH: how far parameter 4 moves, either way. Aftertouch (channel pressure) from FL moves the chosen parameter."},
+    {"mw1d","DEST1",0,NUM_P,0,PG_SETUP,true,"MOD WHEEL: parameter 1 it moves (OFF = none). Mod wheel (CC 1) from FL moves the chosen parameter."},
+    {"mw2d","DEST2",0,NUM_P,0,PG_SETUP,true,"MOD WHEEL: parameter 2 it moves (OFF = none). Mod wheel (CC 1) from FL moves the chosen parameter."},
+    {"mw3d","DEST3",0,NUM_P,0,PG_SETUP,true,"MOD WHEEL: parameter 3 it moves (OFF = none). Mod wheel (CC 1) from FL moves the chosen parameter."},
+    {"mw4d","DEST4",0,NUM_P,0,PG_SETUP,true,"MOD WHEEL: parameter 4 it moves (OFF = none). Mod wheel (CC 1) from FL moves the chosen parameter."},
+    {"mw1a","DEP1",-64,63,0,PG_SETUP,false,"MOD WHEEL: how far parameter 1 moves, either way. Mod wheel (CC 1) from FL moves the chosen parameter."},
+    {"mw2a","DEP2",-64,63,0,PG_SETUP,false,"MOD WHEEL: how far parameter 2 moves, either way. Mod wheel (CC 1) from FL moves the chosen parameter."},
+    {"mw3a","DEP3",-64,63,0,PG_SETUP,false,"MOD WHEEL: how far parameter 3 moves, either way. Mod wheel (CC 1) from FL moves the chosen parameter."},
+    {"mw4a","DEP4",-64,63,0,PG_SETUP,false,"MOD WHEEL: how far parameter 4 moves, either way. Mod wheel (CC 1) from FL moves the chosen parameter."},
+    {"bc1d","DEST1",0,NUM_P,0,PG_SETUP,true,"BREATH: parameter 1 it moves (OFF = none). Breath controller (CC 2) from FL moves the chosen parameter."},
+    {"bc2d","DEST2",0,NUM_P,0,PG_SETUP,true,"BREATH: parameter 2 it moves (OFF = none). Breath controller (CC 2) from FL moves the chosen parameter."},
+    {"bc3d","DEST3",0,NUM_P,0,PG_SETUP,true,"BREATH: parameter 3 it moves (OFF = none). Breath controller (CC 2) from FL moves the chosen parameter."},
+    {"bc4d","DEST4",0,NUM_P,0,PG_SETUP,true,"BREATH: parameter 4 it moves (OFF = none). Breath controller (CC 2) from FL moves the chosen parameter."},
+    {"bc1a","DEP1",-64,63,0,PG_SETUP,false,"BREATH: how far parameter 1 moves, either way. Breath controller (CC 2) from FL moves the chosen parameter."},
+    {"bc2a","DEP2",-64,63,0,PG_SETUP,false,"BREATH: how far parameter 2 moves, either way. Breath controller (CC 2) from FL moves the chosen parameter."},
+    {"bc3a","DEP3",-64,63,0,PG_SETUP,false,"BREATH: how far parameter 3 moves, either way. Breath controller (CC 2) from FL moves the chosen parameter."},
+    {"bc4a","DEP4",-64,63,0,PG_SETUP,false,"BREATH: how far parameter 4 moves, either way. Breath controller (CC 2) from FL moves the chosen parameter."},
 };
 
 // UI pages: each subpage = 8 knobs A..H (-1 = empty)
@@ -254,14 +312,14 @@ struct SubPage { const char* title; int knob[8]; };
 inline const SubPage kPages[][5] = {
     /*TRIG*/ {{"TRIG", {NOTE, VEL, LEN, PROB, PORT, PTIM, -1, -1}}, {"ARP", {ARPM, ASPD, ARNG, ANLN, ALEN, -1, -1, -1}}, {"EUCLID", {EUC, PL1, PL2, EOP, RO1, RO2, TRO, -1}}},
     /*SRC*/  {{"SRC", {TUNE, PLAY, XFAD, SLOT, STRT, LSTR, LEND, ENDP}}, {"WAVE", {-1, -1, -1, -1, -1, -1, -1, -1}}, {nullptr,{}}},
-    /*FLTR*/ {{"FLTR 1", {FATK, FDEC, FSUS, FREL, FREQ, RESO, FTYP, FENV}}, {"FLTR 2", {FDEL, FSPR, KEYT, BASE, WDTH, -1, -1, -1}}, {nullptr,{}}},
+    /*FLTR*/ {{"FLTR 1", {FATK, FDEC, FSUS, FREL, FREQ, RESO, FTYP, FENV}}, {"FLTR 2", {FDEL, FSPR, KEYT, BASE, WDTH, FMACH, -1, -1}}, {nullptr,{}}},
     /*AMP*/  {{"AMP", {AATK, AHLD, ADEC, ASUS, AREL, OVER, PAN, VOL}}, {nullptr,{}}, {nullptr,{}}},
     /*FX*/   {{"FX 1", {F1A, F1B, F1C, F1D, F1E, F1F, F1G, F1H}}, {"FX 2", {F2A, F2B, F2C, F2D, F2E, F2F, F2G, F2H}},
               {"ROUTING", {SND1, SND2, SND3, ROUT, BR, SRR, FX1T, FX2T}}},
     /*MOD*/  {{"LFO 1", {L1SPD, L1MUL, L1FAD, L1DST, L1WAV, L1SPH, L1MOD, L1DEP}}, {"LFO 2", {L2SPD, L2MUL, L2FAD, L2DST, L2WAV, L2SPH, L2MOD, L2DEP}},
               {"MOD ENV", {MATK, MDEC, MSUS, MREL, MRST, MDST, MDEP, -1}},
               {"FX LFO 1", {XL1SPD, XL1MUL, XL1FAD, XL1DST, XL1WAV, XL1SPH, XL1MOD, XL1DEP}}, {"FX LFO 2", {XL2SPD, XL2MUL, XL2FAD, XL2DST, XL2WAV, XL2SPH, XL2MOD, XL2DEP}}},
-    /*SETUP*/{{"SETUP", {POLY, PMODE, REUSE, OCT, CHAIN, EMODE, LEVEL, VCURV}}, {"SETUP 2", {UNI, UDTN, USPR, OPHS, -1, -1, -1, -1}}, {nullptr,{}}},
+    /*SETUP*/{{"SETUP", {POLY, PMODE, REUSE, OCT, CHAIN, EMODE, LEVEL, VCURV}}, {"SETUP 2", {UNI, UDTN, USPR, OPHS, PBD, -1, -1, -1}}, {"CONTROLS", {KT1D, KT2D, KT3D, KT4D, KT1A, KT2A, KT3A, KT4A}}},
 };
 
 // ---- insert / send FX machines (stage 1 set; the full Tonverk library lands in stage 4)
@@ -368,6 +426,7 @@ inline const int kSubNotes[8] = {60, 62, 64, 65, 67, 69, 71, 72};
 // Parameters each subtrack keeps for itself (the rest are shared by the whole track = the supertrack)
 inline bool perSub(int p) {
     if (p == SND1 || p == SND2 || p == SND3 || p == SROUT || p == CHOKE || p == EMODE) return true;
+    if (p >= VM1D && p <= VM4A) return true;                // Tonverk: velocity modulation is set per subtrack
     if (p == MACH || p == SLOT || p >= ARPM) return false;
     const int pg = kParams[p].page;
     return pg == PG_TRIG || pg == PG_SRC || pg == PG_FLTR || pg == PG_AMP || pg == PG_MOD;

@@ -77,6 +77,10 @@ void DigivertProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
         const auto msg = m.getMessage();
         if (msg.isNoteOn()) midiScratch[(size_t)nm++] = {m.samplePosition, 1, msg.getChannel(), msg.getNoteNumber(), msg.getFloatVelocity()};
         else if (msg.isNoteOff()) midiScratch[(size_t)nm++] = {m.samplePosition, 0, msg.getChannel(), msg.getNoteNumber(), 0.0f};
+        else if (msg.isPitchWheel()) midiScratch[(size_t)nm++] = {m.samplePosition, 2, msg.getChannel(), 0, (float)(msg.getPitchWheelValue() - 8192) / 8192.0f};
+        else if (msg.isChannelPressure()) midiScratch[(size_t)nm++] = {m.samplePosition, 4, msg.getChannel(), 0, (float)msg.getChannelPressureValue() / 127.0f};
+        else if (msg.isController() && (msg.getControllerNumber() == 1 || msg.getControllerNumber() == 2))
+            midiScratch[(size_t)nm++] = {m.samplePosition, 3, msg.getChannel(), msg.getControllerNumber(), (float)msg.getControllerValue() / 127.0f};
         else if (msg.isAllNotesOff() || msg.isAllSoundOff()) engine.allOff();
         else if (msg.isProgramChange()) { engine.seqMode.store(0); engine.cue.store(juce::jlimit(0, NUM_SLOTS - 1, msg.getProgramChangeNumber())); }   // PC 0-127 = A01-H16 (Tonverk)
     }
@@ -517,6 +521,10 @@ juce::String DigivertProcessor::stateString() {
         e->setAttribute("rows", r);
     }
     { juce::String c; for (int v : chain) c << v << ','; x.createNewChildElement("CHAIN")->setAttribute("list", c); }
+    // MEMORIZE snapshots stay with the project (Tonverk keeps them across restarts)
+    for (int sl = 0; sl < NUM_SLOTS; ++sl) if (const auto m = memo[sl]) {
+        unpackPattern(*m, *tmpPat, *engine.blank);
+        auto* e = x.createNewChildElement("MEMO"); e->setAttribute("i", sl); writeKitPattern(*e, m->kit, *tmpPat); }
     auto* pool = x.createNewChildElement("POOL");
     const juce::ScopedLock l(stateLock);
     for (int k = 1; k < POOL; ++k) if (poolPaths[k].isNotEmpty()) pool->setAttribute("p" + juce::String(k), poolPaths[k]);
@@ -561,6 +569,10 @@ void DigivertProcessor::applyStateString(const juce::String& str, bool includeUi
             row.mute = (uint16_t)v[4].getIntValue(); row.muteSet = (uint8_t)(v[5].getIntValue() != 0);
             if ((int)songs[i].rows.size() < MAX_ROWS) songs[i].rows.push_back(row); }
     }
+    for (auto& m : memo) m.reset();
+    for (auto* e : x->getChildWithTagNameIterator("MEMO")) {
+        const int sl = e->getIntAttribute("i", -1); if (sl < 0 || sl >= NUM_SLOTS) continue;
+        readKitPattern(*e, *tmpKit, *tmpPat); memo[sl] = makeSlot(*tmpKit, *tmpPat); }
     chain.clear();
     if (auto* c = x->getChildByName("CHAIN")) for (auto& v : juce::StringArray::fromTokens(c->getStringAttribute("list"), ",", "")) if (v.isNotEmpty() && chain.size() < (size_t)MAX_CHAIN) chain.push_back(juce::jlimit(0, NUM_SLOTS - 1, v.getIntValue()));
     curSong = juce::jlimit(0, NUM_SONGS - 1, x->getIntAttribute("song", 0));

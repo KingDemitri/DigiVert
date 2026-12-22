@@ -69,7 +69,8 @@ public:
     bool slotUsed(int s) const { const juce::ScopedLock l(stateLock); return s == uiSlot || (s >= 0 && s < dv::NUM_SLOTS && engine.slotOwn[s] != nullptr); }
     void selectPattern(int s);                       // cue (playing) or switch (stopped), using the TRANSITION mode; leaves chain/song mode
     void copyPattern(int s); void pastePattern(int s); void clearPattern(int s, bool wholeKit); bool hasClipboard() const { return clipboard != nullptr; }
-    void memorizePattern(); void recallPattern(); bool hasMemo() const { return memo[uiSlot] != nullptr; }
+    void memorizePattern(); void recallPattern(); void recallPage(int track, int page);   /* page = PG_TRIG..PG_SETUP */
+    juce::String asEstimate() const;                 /* "about 2 min 10 s, 38 MB" */ bool hasMemo() const { return memo[uiSlot] != nullptr; }
     static juce::String patName(int s) { return juce::String::charToString((juce::juce_wchar)('A' + s / 16)) + juce::String(s % 16 + 1).paddedLeft('0', 2); }
     int mode() const { return uiMode; }
     void setMode(int m);

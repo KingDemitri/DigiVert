@@ -39,7 +39,7 @@ ArrangePanel::ArrangePanel(DigivertEditor& e, DigivertProcessor& p) : ed(e), pro
     chainToSong.onClick = [this] { proc.songFromChain(); setView(V_SONG); };
     chainToSong.setTooltip("Turn the chain into the rows of the selected song (replaces its rows).");
     memo.onClick = [this] { proc.memorizePattern(); };
-    memo.setTooltip("Remember the playing pattern as it is now (sounds and sequence), so you can tweak freely and go back with RECALL. Not saved with the project.");
+    memo.setTooltip("Remember the playing pattern as it is now (sounds and sequence), so you can tweak freely and go back with RECALL. Each pattern has its own snapshot, saved with the project. Right-click a page tab (TRIG, SRC...) to recall just that page.");
     recall.onClick = [this] { proc.recallPattern(); ed.repaintAll(); };
     recall.setTooltip("Go back to what this pattern was when you pressed MEMORIZE.");
     muteG.setClickingTogglesState(false); muteP.setClickingTogglesState(false);
@@ -131,7 +131,7 @@ ArrangePanel::ArrangePanel(DigivertEditor& e, DigivertProcessor& p) : ed(e), pro
     songMode.setBounds(0, 52, 150, 32); loopBtn.setBounds(156, 52, 120, 32); insRow.setBounds(282, 52, 110, 32); delRow.setBounds(398, 52, 110, 32);
     copyRow.setBounds(514, 52, 110, 32); pasteRow.setBounds(630, 52, 110, 32); fromChain.setBounds(746, 52, 150, 32);
     for (int i = 0; i < 8; ++i) asK[i].setBounds(i * 120, 8, 116, 120);
-    asName.setBounds(70, 140, 300, 32); asTest.setBounds(390, 140, 150, 32); asGo.setBounds(546, 140, 150, 32); asStop.setBounds(702, 140, 120, 32);
+    asName.setBounds(70, 140, 220, 32); asTest.setBounds(300, 140, 130, 32); asGo.setBounds(436, 140, 130, 32); asStop.setBounds(572, 140, 100, 32);
     setView(V_PATTERN);
     startTimerHz(15);
 }
@@ -247,6 +247,7 @@ void ArrangePanel::paint(juce::Graphics& g) {
         if (busy) { g.setColour(pal::play); g.fillRoundedRectangle(pr.withWidth(PW * proc.asProgress.load()), 4); }
         label(proc.asStatus.isEmpty() ? (proc.hasSamplerInput() ? "Ready. Samples go to TRACK " + juce::String(ed.selectedTrack() + 1) + "." : "Digivert's audio input is off: see step 5 below.") : proc.asStatus,
               0, 206, PW, 15.0f, proc.asStatus.startsWith("Done") ? pal::play : pal::text, false);
+        label("Estimate: " + proc.asEstimate(), 684, 146, 276, 13.0f, pal::dim, false);
         label("Samples go to the selected track: TRACK " + juce::String(juce::jlimit(0, 7, ed.selectedTrack()) + 1) + (ed.selectedTrack() >= 8 ? " (select an audio track first)" : ""), 0, 232, PW, 13.0f);
         g.setColour(pal::text.withAlpha(0.85f)); g.setFont(juce::FontOptions(14.0f)); g.drawFittedText(kAsHelp, 0, 262, PW, 300, juce::Justification::topLeft, 14);
     }

@@ -43,6 +43,9 @@ public:
     bool arpEditorVisible() const { return page == 0 && track < 8 && std::min(sub, numSub() - 1) == 1 && stepSel < 0; }
     bool eucPageVisible() const { return page == 0 && std::min(sub, numSub() - 1) == (track < 8 ? 2 : 1); }
     void bakeEuclid();
+    int ctlSrc = 0;                                   // SETUP > CONTROLS: which source the knobs show
+    bool ctlPageVisible() const { return page == 6 && track < 8 && numSub() > 2 && std::min(sub, numSub() - 1) == 2; }
+    juce::Rectangle<int> ctlSrcRect(int i) const { return {230 + i * 160, 404, 154, 30}; }
     void presetMenu(); void savePresetDialog();
 private:
     struct Content : juce::Component, juce::SettableTooltipClient { DigivertEditor& ed; explicit Content(DigivertEditor& e) : ed(e) {}
