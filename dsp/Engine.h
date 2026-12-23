@@ -58,10 +58,11 @@ inline int zeroCross(const Sample& s, double pos, int win) {
     return p;
 }
 
-struct Region { SamplePtr own; const Sample* s = nullptr; int root = 60; double st = 0, en = -1, ls = -1, le = -1; bool loop = false; float xfadeSec = 0; float lorand = -1, hirand = -1; };
+struct Region { SamplePtr own; const Sample* s = nullptr; int root = 60; double st = 0, en = -1, ls = -1, le = -1; bool loop = false; float xfadeSec = 0; float lorand = -1, hirand = -1;
+                float gain = 1.0f, tune = 0.0f; };   // per-sample level (linear) and tune (semitones), set in the instrument editor
 struct Layer { int lo = 0, hi = 127; int rr = 0; std::vector<Region> regs; };
 struct Zone { int root = 60; std::vector<Layer> layers; };
-struct Instrument { std::vector<Zone> zones; std::string name; bool subtracks = false; };
+struct Instrument { std::vector<Zone> zones; std::string name; bool subtracks = false; bool loopRel = false; };   // loopRel: loops keep going after the key is released
 using InstPtr = std::shared_ptr<const Instrument>;
 
 // ---------------- sequencer data ----------------
@@ -227,6 +228,7 @@ struct Voice {
     // source
     int mach = 0, sub = -1, slot = 0; uint32_t gen = 0; const Sample* smp = nullptr;
     const Instrument* inst = nullptr; uint32_t instGen = 0;
+    float regGain = 1.0f, regTune = 0.0f;
     bool fixedRegion = false, loopWhileGate = false; double rs = 0, re = 0, rls = 0, rle = 0; int rplay = 0; float rxf = 0; float rootSemis = 0;
     bool noteTransposes = true;
     // granular (Stretch / Stretcher) and Werp
@@ -268,6 +270,10 @@ struct Engine {
     float subOvl[8][NUM_SUB][NUM_P];
     Voice voices[8][MAX_VOICES];
     FxSlot fx[NUM_TRACKS][2];
+    FxSlot fxAlt[8];                               // second FX 1 for subtracks routed to "FX 1" only (runs only when one is)
+    std::atomic<int> lastZone[8];                  // the zone / subtrack the last note picked (instrument editor FOLLOW KEY)
+    // recorder tap: the processor points this at its buffer; process() copies track recTap's output (post FX, pre level) into it
+    int recTap = -1; float* recDst[2] = {nullptr, nullptr}; long long recCap = 0, recWrite = 0;
     bool liveTrig[NUM_TRACKS] = {};
     Lfo xlfo[NUM_TRACKS][2]; float xmod[NUM_TRACKS][20] = {};   // FX LFOs and their offsets: [0..15] FX knobs, [16..18] sends
     Lfo trackLfo[8][2];
@@ -276,7 +282,7 @@ struct Engine {
     long long lastPlayedK[NUM_TRACKS]; long long lastPlayedKSub[8][NUM_SUB]; uint32_t ageCounter = 0;
     uint16_t rrPos[8][128][16] = {}; int8_t rrDir[8][128][16] = {};
     std::vector<float> buf;              // scratch: per track stereo, buses, sends, outs, sub injection, voice scratch
-    float* trk[NUM_TRACKS][2]; float* outs[NUM_OUTS][2]; float* inj[8][2][2]; float* vbuf[2];
+    float* trk[NUM_TRACKS][2]; float* outs[NUM_OUTS][2]; float* inj[8][3][2]; bool altUsedAny[8] = {}; float* vbuf[2];
     double lastSeqPos = -1; bool wasPlaying = false; Rng rng;
 
     // ---- stage 5: pattern banks, chains/songs, mutes (shared state)
@@ -327,13 +333,15 @@ struct Engine {
 
     void prepare(float sampleRate, int block) {
         sr = sampleRate; maxBlock = std::max(block, 32);
-        buf.assign((size_t)(NUM_TRACKS + NUM_OUTS + 16 + 1) * 2 * (size_t)maxBlock, 0.0f);
+        buf.assign((size_t)(NUM_TRACKS + NUM_OUTS + 24 + 1) * 2 * (size_t)maxBlock, 0.0f);
         float* p = buf.data();
         for (int t = 0; t < NUM_TRACKS; ++t) for (int c = 0; c < 2; ++c) { trk[t][c] = p; p += maxBlock; }
         for (int o = 0; o < NUM_OUTS; ++o) for (int c = 0; c < 2; ++c) { outs[o][c] = p; p += maxBlock; }
-        for (int t = 0; t < 8; ++t) for (int k = 0; k < 2; ++k) for (int c = 0; c < 2; ++c) { inj[t][k][c] = p; p += maxBlock; }
+        for (int t = 0; t < 8; ++t) for (int k = 0; k < 3; ++k) for (int c = 0; c < 2; ++c) { inj[t][k][c] = p; p += maxBlock; }
         for (int c = 0; c < 2; ++c) { vbuf[c] = p; p += maxBlock; }
         for (int t = 0; t < NUM_TRACKS; ++t) for (int s = 0; s < 2; ++s) fx[t][s].prepare(sr, t < 8 ? 2.0f : 4.0f);
+        for (auto& f : fxAlt) f.prepare(sr, 2.0f);
+        for (auto& z : lastZone) z.store(-1);
         for (auto& tv : voices) for (auto& v : tv) v = Voice();
     }
 
@@ -484,13 +492,18 @@ struct Engine {
         Voice probe; probe.sub = sub;
         // which sample?
         const Sample* smp = nullptr; int slot = 0; uint32_t gen = 0; const Instrument* in = nullptr; uint32_t ig = 0; const Region* reg = nullptr;
-        if (mach == M_MULTI || mach == M_SUB) {
+        float subLock = -1.0f;
+        if (mach == M_SUB && sub >= 0) { const float sl = subOvl[t][sub][SLOT]; if (std::isfinite(sl) && sl >= 1.0f) subLock = sl; }
+        if (subLock >= 1.0f) {   // a sample lock on a subtrack trig plays that pool sample instead of the subtrack's own
+            slot = std::min(POOL - 1, (int)std::lround(subLock)); smp = pool[slot].load(std::memory_order_acquire); gen = poolGen[slot].load(); if (!smp || smp->len() < 4) return;
+            in = inst[t].load(std::memory_order_acquire); ig = instGen[t].load();
+        } else if (mach == M_MULTI || mach == M_SUB) {
             in = inst[t].load(std::memory_order_acquire); ig = instGen[t].load(); if (!in) return;
             int zi = -1;
             if (mach == M_SUB) zi = sub;
             else { int best = 1 << 20; for (int i = 0; i < (int)in->zones.size(); ++i) { const int d = std::abs(in->zones[(size_t)i].root - note); if (d < best) { best = d; zi = i; } } }
             reg = pickRegion(t, *in, zi, vel); if (!reg || !reg->s || reg->s->len() < 4) return;
-            smp = reg->s;
+            smp = reg->s; lastZone[t].store(zi);
         } else if (isWtMachine(mach)) {
             const int w1 = (int)std::round(pv(t, WT1)), w2 = (int)std::round(pv(t, WT2));
             const bool has1 = w1 > 0 && w1 < WTPOOL && wtPool[w1].load(), has2 = mach == M_WAVEFINDER && w2 > 0 && w2 < WTPOOL && wtPool[w2].load();
@@ -514,6 +527,7 @@ struct Engine {
         v->active = true; v->gate = true; v->note = note; v->vel = vel; v->age = ++ageCounter; v->gateLeft = gateSamples; v->fadeOut = 1;
         v->sub = sub; v->mach = mach; v->smp = smp; v->slot = slot; v->gen = gen; v->inst = in; v->instGen = ig;
         v->choke = 1; v->chokeStep = 0; v->vibPh = 0; v->vibT = 0;
+        v->regGain = reg ? reg->gain : 1.0f; v->regTune = reg ? reg->tune : 0.0f;
         v->pitchTarget = (float)note; v->pitch = (wasActive && vp(*v, t, PORT) >= 0.5f && mono) ? prevPitch : (float)note;
         const int len = smp->len(); const int play = (int)vp(*v, t, PLAY);
         v->rev = (play == 1 || play == 3); v->fixedRegion = false; v->loopWhileGate = false; v->noteTransposes = true; v->rootSemis = 60;
@@ -524,13 +538,15 @@ struct Engine {
             v->rootSemis = (float)reg->root;
             const double en = reg->en > 0 ? reg->en : len - 1;
             setRegion(reg->st, en, reg->ls >= 0 ? reg->ls : reg->st, reg->le > 0 ? reg->le : en);
-            v->rplay = reg->loop ? 2 : 0; v->rev = false; v->loopWhileGate = reg->loop;
+            v->rplay = reg->loop ? 2 : 0; v->rev = false; v->loopWhileGate = reg->loop && !in->loopRel;
             const double ll = v->rle - v->rls; v->rxf = ll > 0 ? (float)clampd(reg->xfadeSec * smp->sr / (ll * 0.5), 0.0, 1.0) : 0.0f;
+        } else if (mach == M_SUB && !reg) {   // sample-locked subtrack trig: the whole pool sample, START/END etc. apply
+            v->noteTransposes = false;
         } else if (mach == M_SUB && reg) {
             v->noteTransposes = false;
             const double en = reg->en > 0 ? reg->en : len - 1; const double L = en - reg->st;
             setRegion(reg->st + vp(*v, t, STRT) / 127.0 * L, reg->st + vp(*v, t, ENDP) / 127.0 * L, reg->st + vp(*v, t, LSTR) / 127.0 * L, reg->st + vp(*v, t, LEND) / 127.0 * L);
-            if (play < 2 && reg->loop) { v->rplay = 2; v->loopWhileGate = true; v->rls = reg->ls >= 0 ? reg->ls : v->rls; v->rle = reg->le > 0 ? reg->le : v->rle; }
+            if (play < 2 && reg->loop) { v->rplay = 2; v->loopWhileGate = !in->loopRel; v->rls = reg->ls >= 0 ? reg->ls : v->rls; v->rle = reg->le > 0 ? reg->le : v->rle; }
         } else if (mach == M_SLICE || mach == M_GRID) {
             int count = 0; double st = 0, en = len - 1, lp = 0;
             const int sl = (int)std::round(vp(*v, t, SLICE)), sn = std::max(1, (int)std::round(vp(*v, t, SLEN)));
@@ -672,6 +688,7 @@ struct Engine {
             v.pitch += (v.pitchTarget - v.pitch) * (1.0f - std::exp(-(float)m / sr / std::max(pt, 1e-4f)));
             float semis = mp(v, t, TUNE, md);
             if (t < 8) semis += ctl[t][0] * pv(t, PBD);
+            semis += v.regTune;
             if (v.noteTransposes) semis += v.pitch - v.rootSemis + 12.0f * pv(t, OCT);
             if (v.mach == M_MULTI) {
                 const float dep = mp(v, t, VIBR, md) / 127.0f, hz = 0.5f * std::pow(24.0f, mp(v, t, VSPD, md) / 127.0f), fd = mp(v, t, VFAD, md);
@@ -726,15 +743,15 @@ struct Engine {
             const bool mfOn = hasMachFilter(v.mach);
             const float spr = isWtMachine(v.mach) ? 0.0f : mp(v, t, FSPR, md) / 64.0f;          // +-1 octave between left and right
             // Digitakt II filter machines: 0 MULTI-MODE, 1 LOWPASS 4, 2 EQ, 3 COMB-, 4 COMB+, 5 LEGACY
-            const int fm = mfOn ? 0 : std::max(0, std::min(5, (int)vp(v, t, FMACH)));
+            const int fmach = mfOn ? 0 : std::max(0, std::min(5, (int)vp(v, t, FMACH)));
             const float eqGain = std::pow(10.0f, (mp(v, t, RESO, md) - 64.0f) / 63.0f * 18.0f / 20.0f) - 1.0f;   // EQ: RESO = GAIN (+-18 dB)
             const float eqK = 1.0f / (0.4f * std::pow(30.0f, typ));                                                // EQ: TYPE = Q (0.4..12)
-            const float combFb = (fm == 3 ? -1.0f : 1.0f) * 0.97f * mp(v, t, RESO, md) / 127.0f;                // COMB: RESO = FDBK
+            const float combFb = (fmach == 3 ? -1.0f : 1.0f) * 0.97f * mp(v, t, RESO, md) / 127.0f;                // COMB: RESO = FDBK
             const float combA = 1.0f - std::exp(-2.0f * kPi * std::min(knobHz(typ * 127.0f), sr * 0.45f) / sr);  // COMB: TYPE = LPF in the feedback
             const float combD = clampf(sr / std::max(fq, 5.0f), 2.0f, (float)Voice::COMBN - 3.0f);
             const float combNorm = 1.0f - 0.6f * std::fabs(combFb);
             for (int c = 0; c < 2; ++c) { const float sf = spr == 0 ? 1.0f : std::pow(2.0f, c == 0 ? -spr : spr);
-                if (!mfOn) { v.mm[c].set(fq * sf, sr, fm == 2 ? eqK : kRes); if (fm == 1) v.ma[c].set(fq * sf, sr, 1.414f);
+                if (!mfOn) { v.mm[c].set(fq * sf, sr, fmach == 2 ? eqK : kRes); if (fmach == 1) v.ma[c].set(fq * sf, sr, 1.414f);
                              if (hpHz > 0) v.bwH[c].set(hpHz, sr, 1.414f); v.bwL[c].set(std::min(lpHz, sr * 0.45f), sr, 1.414f); } }
             const bool bwLp = !mfOn && lpHz < 19000.0f;
             const float hpHzE = mfOn ? 0.0f : hpHz;
@@ -761,7 +778,7 @@ struct Engine {
             // gains
             const int vc = (int)pv(t, VCURV); const float vv = v.vel;
             const float velG = vc == 0 ? 1.0f : vc == 1 ? std::sqrt(vv) : vc == 2 ? vv : vc == 3 ? vv * vv : 0.2f + 0.8f * vv * vv;
-            const float g = a * velG * levelGain(mp(v, t, VOL, md)) * levelGain(mp(v, t, SLEV, md));
+            const float g = a * velG * levelGain(mp(v, t, VOL, md)) * levelGain(mp(v, t, SLEV, md)) * v.regGain;
             const float pan = mp(v, t, PAN, md) / 64.0f; const float gl = g * std::cos((pan + 1) * kPi * 0.25f) * 1.414f, gr = g * std::sin((pan + 1) * kPi * 0.25f) * 1.414f;
             const float gl0 = v.gL, gr0 = v.gR; v.gL = gl; v.gR = gr;
             // werp segment geometry
@@ -915,12 +932,12 @@ struct Engine {
                     if (T) {
                         const float fr = (pp0[0] + (tPos[0] - pp0[0]) * wI) * (float)(T->frames - 1);
                         const float mx = pm0 + (wMix - pm0) * wI, gm0 = swG0 + (swG1 - swG0) * wI, gS0 = jpSideGain(mx), nrm = 0.9978f / std::sqrt(gm0 * gm0 + 6.0f * gS0 * gS0), gm = gm0 * nrm, gS = gS0 * nrm;   // same loudness at every MIX
-                        v.nmz += nmCoef * (nz - v.nmz); const double fm = 1.0 + nmAmt * v.nmz * 0.8;
+                        v.nmz += nmCoef * (nz - v.nmz); const double nmF = 1.0 + nmAmt * v.nmz * 0.8;
                         for (int u = 0; u < U; ++u) {
                             double& ph = v.oph[0][u]; const float y = T->read(tLvl[0], fr, (float)ph) * gm * 0.5f;
                             ph += tInc[0] * uRat[u]; ph -= std::floor(ph); x[0] += y * uL[u]; x[1] += y * uR[u];
                             if (gS > 1e-4f) for (int k = 0; k < 6; ++k) { double& sq = v.swPh[k][u]; float rp = (float)sq + swPm[k]; rp -= std::floor(rp);
-                                const float z = T->read(tLvl[0], fr, rp) * gS * 0.5f; sq += tInc[1] * swRat[k] * uRat[u] * fm; sq -= std::floor(sq);
+                                const float z = T->read(tLvl[0], fr, rp) * gS * 0.5f; sq += tInc[1] * swRat[k] * uRat[u] * nmF; sq -= std::floor(sq);
                                 x[0] += z * swL[k] * uL[u]; x[1] += z * swR[k] * uR[u]; }
                             else for (int k = 0; k < 6; ++k) { double& sq = v.swPh[k][u]; sq += tInc[1] * swRat[k] * uRat[u]; sq -= std::floor(sq); }
                         }
@@ -987,7 +1004,7 @@ struct Engine {
                     auto mmf = [&](float z) {
                         float l, b, h;
                         if (!mfOn) {
-                            switch (fm) {
+                            switch (fmach) {
                                 case 1: { float l2, b2, h2; v.mm[c].tick(z, l, b, h); v.ma[c].tick(l, l2, b2, h2); return l2; }
                                 case 2: v.mm[c].tick(z, l, b, h); return z + eqGain * eqK * b;
                                 case 3: case 4: {
@@ -1223,7 +1240,8 @@ struct Engine {
         n = std::min(n, maxBlock);
         for (int t = 0; t < NUM_TRACKS; ++t) { std::fill(trk[t][0], trk[t][0] + n, 0.0f); std::fill(trk[t][1], trk[t][1] + n, 0.0f); }
         for (int o = 0; o < NUM_OUTS; ++o) { std::fill(outs[o][0], outs[o][0] + n, 0.0f); std::fill(outs[o][1], outs[o][1] + n, 0.0f); }
-        for (int t = 0; t < 8; ++t) for (int k = 0; k < 2; ++k) for (int c = 0; c < 2; ++c) std::fill(inj[t][k][c], inj[t][k][c] + n, 0.0f);
+        for (int t = 0; t < 8; ++t) for (int k = 0; k < 3; ++k) for (int c = 0; c < 2; ++c) std::fill(inj[t][k][c], inj[t][k][c] + n, 0.0f);
+        for (auto& a : altUsedAny) a = false;
         const float bpm = (float)std::max(20.0, hi.bpm); curBpm = bpm;
         if (wasPlaying && !hi.playing) { for (auto& tv : voices) for (auto& v : tv) if (v.active && v.gateLeft >= 0) releaseVoice(v);
             for (auto& a : arp) { int k = 0; for (int i = 0; i < a.n; ++i) if (a.gate[i] < 0) { a.note[k] = a.note[i]; a.gate[k] = a.gate[i]; a.vel[k] = a.vel[i]; ++k; } a.n = k; if (!k) a.run = false; } }
@@ -1318,7 +1336,7 @@ struct Engine {
             const float o1 = xlfo[t][0].run(n, sr, sps, spd1, kMult[std::max(0, std::min(11, (int)pv(t, XL1MUL)))], pv(t, XL1FAD), (int)pv(t, XL1WAV), pv(t, XL1SPH), (int)pv(t, XL1MOD)) * dep1 / 64.0f;
             const int d1 = (int)pv(t, XL1DST); if (d1 >= 1 && d1 <= 19) xmod[t][d1 - 1] += o1 * 127.0f;
         }
-        auto fxRun = [&](int t, int slot) {
+        auto fxRun = [&](int t, int slot, FxSlot* unit = nullptr, float* bl = nullptr, float* br = nullptr) {
             const int type = (int)pv(t, slot == 0 ? FX1T : FX2T); if (type == FX_BYPASS) return;
             float p[8]; for (int i = 0; i < 8; ++i) p[i] = clampf(pv(t, (slot == 0 ? F1A : F2A) + i) + xmod[t][slot * 8 + i], 0, 127);
             ctx.stepsPerSec = bpm / 60.0f * 4.0f * kSpeeds[pat.t[t].speed]; ctx.noteTrig = trigged[t];
@@ -1330,7 +1348,7 @@ struct Engine {
                 if (src >= 0 && src != t) { ctx.scL = trk[src][0]; ctx.scR = trk[src][1]; }
             }
             ctx.gate = false; if (t < 8) for (const auto& v : voices[t]) if (v.active && v.gate) { ctx.gate = true; break; }
-            fx[t][slot].process(type, p, trk[t][0], trk[t][1], n, ctx, kindOf(t) == TK_SEND);
+            (unit ? *unit : fx[t][slot]).process(type, p, bl ? bl : trk[t][0], br ? br : trk[t][1], n, ctx, kindOf(t) == TK_SEND);
         };
         auto addTo = [&](int dst, float g, float* const* src) {   // dst: 0 MIX(track 15), 1-4 bus, 5-11 out 2-8
             float* dl; float* dr;
@@ -1347,7 +1365,9 @@ struct Engine {
             addTo(r, lv, src);
         };
         auto addInj = [&](int t, int k) { for (int c = 0; c < 2; ++c) for (int i = 0; i < n; ++i) trk[t][c][i] += inj[t][k][c][i]; };
-        for (int t = 0; t < 8; ++t) { fxRun(t, 0); addInj(t, 0); fxRun(t, 1); addInj(t, 1); routeTrack(t, true); }
+        for (int t = 0; t < 8; ++t) { fxRun(t, 0); addInj(t, 0); fxRun(t, 1); addInj(t, 1);
+            if (altUsedAny[t]) { fxRun(t, 0, &fxAlt[t], inj[t][2][0], inj[t][2][1]); addInj(t, 2); }   // subtracks routed to FX 1 only
+            routeTrack(t, true); }
         for (int t = 8; t < 12; ++t) { fxRun(t, 0); fxRun(t, 1); routeTrack(t, false); }
         for (int t = 12; t < 15; ++t) { fxRun(t, 0); routeTrack(t, false); }
         fxRun(15, 0);
@@ -1357,6 +1377,10 @@ struct Engine {
             for (int c = 0; c < 2; ++c) for (int i = 0; i < n; ++i) { const float x = trk[15][c][i] * drv; trk[15][c][i] = (std::tanh(x + 0.08f * movd) - std::tanh(0.08f * movd)) * comp; }
         }
         for (int i = 0; i < n; ++i) { outs[0][0][i] = trk[15][0][i] * mixLv; outs[0][1][i] = trk[15][1][i] * mixLv; }
+        if (recTap >= 0 && recTap < NUM_TRACKS && recDst[0] && recWrite < recCap) {   // the Recorder sampling a track (15 = the mix)
+            const long long k = std::min<long long>(n, recCap - recWrite);
+            for (long long i = 0; i < k; ++i) { recDst[0][recWrite + i] = trk[recTap][0][i] * (recTap == 15 ? mixLv : 1.0f); recDst[1][recWrite + i] = trk[recTap][1][i] * (recTap == 15 ? mixLv : 1.0f); }
+            recWrite += k; }
         for (int o = 1; o < NUM_OUTS; ++o) if (o >= numOutPairs) for (int c = 0; c < 2; ++c) for (int i = 0; i < n; ++i) outs[0][c][i] += outs[o][c][i];
         for (int o = 0; o < numOutPairs && o < NUM_OUTS; ++o) for (int c = 0; c < 2; ++c) {
             float* d = out[o * 2 + c]; if (!d) continue;
@@ -1377,6 +1401,7 @@ struct Engine {
                 const int r = (int)spv(t, v.sub, SROUT);
                 float* dl = nullptr; float* dr = nullptr;
                 if (r == 0) { dl = trk[t][0] + off; dr = trk[t][1] + off; } else if (r == 1) { dl = inj[t][0][0] + off; dr = inj[t][0][1] + off; } else if (r == 2) { dl = inj[t][1][0] + off; dr = inj[t][1][1] + off; }
+                else if (r == 4) { dl = inj[t][2][0] + off; dr = inj[t][2][1] + off; altUsedAny[t] = true; }
                 if (dl) for (int i = 0; i < n; ++i) { dl[i] += vbuf[0][i]; dr[i] += vbuf[1][i]; }
                 for (int s = 0; s < 3; ++s) { const float g = spv(t, v.sub, SND1 + s) / 127.0f * lv; if (g > 0.001f) { float* a = trk[12 + s][0] + off; float* b = trk[12 + s][1] + off; for (int i = 0; i < n; ++i) { a[i] += vbuf[0][i] * g; b[i] += vbuf[1][i] * g; } } }
             }

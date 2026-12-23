@@ -2,6 +2,7 @@
 #include "../source/PluginProcessor.h"
 #include "../source/PluginEditor.h"
 #include "../source/ArrangePanel.h"
+#include "../source/ToolPanel.h"
 #include <cstdio>
 #include <thread>
 #if JUCE_LINUX
@@ -501,6 +502,89 @@ int main(int argc, char** argv) {
             CHECK(q->hasMemo(), "the MEMORIZE snapshot reopens with the project");
             q->recallPage(0, dv::PG_SRC); CHECK(std::fabs(q->getParam(0, dv::TUNE) - 4) < 1e-4f && std::fabs(q->getParam(0, dv::FREQ) - 11) < 1e-4f, "recalling one page only restores that page");
             q->recallPattern(); CHECK(std::fabs(q->getParam(0, dv::FREQ) - 127) < 1e-4f, "RECALL restores the whole pattern"); }
+    }
+    // ---- stage 5.2: instrument editor, Recorder, track tools, transforms (each answers a common owner complaint)
+    {
+        Head hs; hs.playing = false;
+        auto tmp = File::getSpecialLocation(File::tempDirectory).getChildFile("dv52"); tmp.deleteRecursively(); tmp.createDirectory();
+        auto mk = [&] { auto r = std::make_unique<DigivertProcessor>(); r->setPlayHead(&hs); r->prepareToPlay(48000, 512); return r; };
+        auto rmsOf = [](const AudioBuffer<float>& b, int a, int n) { double ss = 0; for (int i = a; i < a + n; ++i) ss += (double)b.getSample(0, i) * b.getSample(0, i); return std::sqrt(ss / n); };
+        auto f1 = writeSine(tmp, "rr1.wav", 440), f2 = writeSine(tmp, "rr2.wav", 440), f3 = writeSine(tmp, "soft.wav", 330), f4 = writeSine(tmp, "hard.wav", 660);
+        {   auto r = mk();
+            r->newEmptyKit(0);
+            CHECK(r->engine.machineOf(0) == dv::M_SUB && r->instSpec(0).zones.size() == dv::NUM_SUB, "NEW EMPTY KIT makes a Subtracks kit with 8 empty subtracks");
+            CHECK(r->loadIntoSubtrack(0, 1, Array<File>{f1, f2}, false), "two files load into one subtrack");
+            CHECK(r->instSpec(0).zones[1].layers.size() == 1 && r->instSpec(0).zones[1].layers[0].regs.size() == 2, "...as a round-robin pair in one layer");
+            CHECK(r->loadIntoSubtrack(0, 2, Array<File>{f3, f4}, true) && r->instSpec(0).zones[2].layers.size() == 2
+                  && r->instSpec(0).zones[2].layers[0].hi < r->instSpec(0).zones[2].layers[1].lo, "files as velocity layers split the range");
+            MidiBuffer m; m.addEvent(MidiMessage::noteOn(1, dv::kSubNotes[1], 0.9f), 0); auto a = capture(*r, hs, 0.3, &m);
+            MidiBuffer mo; mo.addEvent(MidiMessage::noteOff(1, dv::kSubNotes[1]), 0); capture(*r, hs, 1.5, &mo);
+            auto spec = r->instSpec(0); for (auto& rg : spec.zones[1].layers[0].regs) rg.gainDb = -12.0f; spec.zones[1].layers[0].regs[0].tune = 0.5f; spec.loopRel = true;
+            r->editInstrument(0, spec);
+            MidiBuffer m2; m2.addEvent(MidiMessage::noteOn(1, dv::kSubNotes[1], 0.9f), 0); auto b = capture(*r, hs, 0.3, &m2);
+            const double la = rmsOf(a, 2400, 4800), lb = rmsOf(b, 2400, 4800);
+            std::printf("  per-sample level: 0 dB %.4f, -12 dB %.4f (%.1f dB)\n", la, lb, 20 * std::log10(lb / std::max(1e-9, la)));
+            CHECK(la > 1e-3 && std::fabs(20 * std::log10(lb / la) + 12) < 1.5, "per-sample LEVEL in a round-robin set changes the level");
+            MemoryBlock mb; r->getStateInformation(mb); auto q = mk(); q->setStateInformation(mb.getData(), (int)mb.getSize());
+            auto qs = q->instSpec(0);
+            CHECK(qs.loopRel && qs.zones.size() == dv::NUM_SUB && std::fabs(qs.zones[1].layers[0].regs[0].gainDb + 12) < 0.01f && std::fabs(qs.zones[1].layers[0].regs[0].tune - 0.5f) < 0.01f
+                  && qs.zones[2].layers.size() == 2, "the edited kit (levels, tune, loop on release, empty subtracks) reopens with the project");
+            auto sfz = tmp.getChildFile("kit.sfz"); CHECK(r->exportSfz(0, sfz) && sfz.loadFileAsString().contains("volume=-12"), "EXPORT SFZ writes the levels");
+            // FX 1 only routing on a subtrack plays
+            r->setSubParam(0, 1, dv::SROUT, 4); bool fin = true;
+            MidiBuffer m3; m3.addEvent(MidiMessage::noteOn(1, dv::kSubNotes[1], 0.9f), 0); auto c = capture(*r, hs, 0.3, &m3);
+            for (int i = 0; i < c.getNumSamples(); ++i) if (!std::isfinite(c.getSample(0, i))) fin = false;
+            CHECK(fin && rmsOf(c, 2400, 4800) > 1e-3, "subtrack routed to FX 1 only is heard"); }
+        // auto loop finds a clean loop in a steady tone (period 100 samples at 480 Hz)
+        {   auto r = mk(); auto f = writeSine(tmp, "tone.wav", 480, 2.0); auto sp = r->sampleFor(f.getFullPathName());
+            double ls = 0, le = 0; float xf = 0; const bool ok = sp && DigivertProcessor::findLoop(*sp, 0, sp->len(), ls, le, xf);
+            const double per = 100.0, k = (le - ls) / per;
+            std::printf("  auto loop: %.0f-%.0f (%.2f periods), xfade %.1f ms\n", ls, le, k, xf * 1000);
+            CHECK(ok && std::fabs(k - std::round(k)) < 0.05 && le - ls > 1000, "AUTO LOOP lands on whole periods of a steady tone"); }
+        // Recorder: internal tap (track 1 after its effects), and a threshold start that waits for sound
+        {   auto r = mk(); r->rec.src = 5; r->rec.lenSteps = 4; r->rec.start = 0;
+            CHECK(r->recArm(), "Recorder arms on a track source without any audio input");
+            MidiBuffer m; m.addEvent(MidiMessage::noteOn(1, 60, 0.9f), 0); capture(*r, hs, 1.0, &m);
+            float pk = 0; for (int i = 0; i < r->recLength(); ++i) pk = std::max(pk, std::fabs(r->recData(0)[(size_t)i]));
+            std::printf("  recorder: %d samples, peak %.3f\n", r->recLength(), pk);
+            CHECK(r->recState.load() == DigivertProcessor::RS_DONE && r->recLength() == 24001 && pk > 0.01f, "Recorder records track 1 for 4 steps at 120 BPM");
+            r->rec.name = "dvtest"; CHECK(r->recSave(1, DigivertProcessor::RD_TRACK, 0, 100, 20000), "a trimmed recording lands on a track");
+            CHECK(r->recState.load() == DigivertProcessor::RS_IDLE && r->engine.machineOf(1) == dv::M_SINGLE, "...as a Single Player sample");
+            auto r2 = mk(); r2->rec.src = 4; r2->rec.start = 1; r2->rec.thrDb = -30; r2->rec.lenSteps = 2; r2->recArm();
+            capture(*r2, hs, 0.3, nullptr); CHECK(r2->recState.load() == DigivertProcessor::RS_ARMED, "threshold start waits through silence");
+            MidiBuffer m2; m2.addEvent(MidiMessage::noteOn(1, 60, 0.9f), 0); capture(*r2, hs, 0.5, &m2);
+            float first = 0; for (int i = 0; i < 64; ++i) first = std::max(first, std::fabs(r2->recData(0)[(size_t)i]));
+            CHECK(r2->recState.load() == DigivertProcessor::RS_DONE && first >= 0.0316f * 0.99f, "...and starts on the first sample over the threshold (the meter's line)");
+            for (auto& f : File::getSpecialLocation(File::userDocumentsDirectory).getChildFile("Digivert/Recordings").findChildFiles(File::findFiles, false, "dvtest*")) f.deleteFile(); }
+        // track swap / copy / paste
+        {   auto r = mk(); r->setParam(0, dv::TUNE, 5); r->setParam(1, dv::TUNE, -3); r->uiPat.t[0].steps[2].kind = 1; r->uiPat.t[1].steps[2] = dv::Step(); r->patternChanged();
+            CHECK(r->swapTracks(0, 1), "track swap runs");
+            CHECK(std::fabs(r->getParam(1, dv::TUNE) - 5) < 1e-4f && std::fabs(r->getParam(0, dv::TUNE) + 3) < 1e-4f && r->uiPat.t[1].steps[2].kind == 1 && r->uiPat.t[0].steps[2].kind == 0, "swap moves sound and sequence");
+            CHECK(!r->swapTracks(0, 9), "audio tracks don't swap with buses");
+            r->setParam(2, dv::FREQ, 33); r->copyTrack(2); CHECK(r->pasteTrack(3) && std::fabs(r->getParam(3, dv::FREQ) - 33) < 1e-4f, "copy / paste track"); }
+        // transforms and lock-on-all-trigs through the editor
+        {   auto r = mk(); for (int s = 0; s < 16; s += 2) { r->uiPat.t[0].steps[s] = dv::Step(); r->uiPat.t[0].steps[s].kind = 1; } r->uiPat.t[0].length = 16; r->patternChanged();
+            std::unique_ptr<AudioProcessorEditor> e(r->createEditor()); auto* de = dynamic_cast<DigivertEditor*>(e.get());
+            de->selectTrackPublic(0); de->transform(0, true);
+            bool inRange = true; for (int s = 0; s < 16; s += 2) { const int v = r->uiPat.t[0].steps[s].vel; if (v < 30 || v > 80) inRange = false; }
+            CHECK(inRange, "random velocity stays inside its range");
+            de->transform(5, true); CHECK(r->uiPat.t[0].steps[0].vel < r->uiPat.t[0].steps[14].vel, "velocity ramp up");
+            de->lockAll(dv::FREQ, 33, true); int n = 0; for (int s = 0; s < 16; ++s) if (auto* lv = r->uiPat.t[0].steps[s].findLock(dv::FREQ)) if (std::fabs(*lv - 33) < 1e-4f) ++n;
+            CHECK(n == 8, "lock a value on every trig of the track");
+            de->clearParamLocks(dv::FREQ); n = 0; for (int s = 0; s < 16; ++s) if (r->uiPat.t[0].steps[s].findLock(dv::FREQ)) ++n;
+            CHECK(n == 0, "clear one knob's locks on the track");
+            de->transform(12, true); CHECK(r->uiPat.t[0].steps[1].kind == 1 && r->uiPat.t[0].steps[0].kind == 0, "shift trigs right");
+            // the editor views render
+            e->setSize(DigivertEditor::W, DigivertEditor::H);
+            r->newEmptyKit(0); r->loadIntoSubtrack(0, 0, Array<File>{f3, f4}, true);
+            de->showPanel(3); CHECK(de->panelView() == 3 && de->tools()->spec.subtracks, "instrument editor opens on the kit");
+            de->tools()->zone = 0; de->tools()->layer = 1; de->tools()->reg = 0;
+            auto img = e->createComponentSnapshot(e->getLocalBounds()); PNGImageFormat png; { auto f = outDir.getChildFile("ui_instrument.png"); f.deleteFile(); FileOutputStream os(f); png.writeImageToStream(img, os); }
+            de->tools()->addLayer(); CHECK(r->instSpec(0).zones[0].layers.size() == 3, "+ LAYER adds a velocity layer");
+            de->showPanel(4); CHECK(de->panelView() == 4, "the Recorder opens");
+            img = e->createComponentSnapshot(e->getLocalBounds()); { auto f = outDir.getChildFile("ui_recorder.png"); f.deleteFile(); FileOutputStream os(f); png.writeImageToStream(img, os); }
+            de->showPanel(-1); }
+        tmp.deleteRecursively();
     }
     // every parameter has help text
     int missing = 0; for (int k = 0; k < dv::NUM_P; ++k) if ((k < dv::F1A || k > dv::F2H) && String(dv::kParams[k].help).isEmpty()) { std::printf("  no help: %s\n", dv::kParams[k].id); ++missing; }

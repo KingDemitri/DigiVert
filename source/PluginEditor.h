@@ -9,7 +9,8 @@ const juce::Colour bg{0xff16171b}, panel{0xff22242a}, panel2{0xff2c2f36}, text{0
 // A knob: drag up/down (Shift = fine), double-click = default, right-click = clear the step's lock.
 struct Knob : juce::Component, juce::SettableTooltipClient {
     std::function<float()> get; std::function<void(float)> set; std::function<juce::String(float)> fmt;
-    std::function<void()> onClear; std::function<bool()> isLocked;
+    std::function<void()> onClear, onMenu; std::function<bool()> isLocked;
+    std::vector<float> snapPts;   // Ctrl-drag snaps to these (comb FREQ: the C notes)
     juce::String name; float lo = 0, hi = 127, def = 0; bool discrete = false; float snap = 0; float dragStart = 0, startVal = 0;
     void paint(juce::Graphics&) override;
     void mouseDown(const juce::MouseEvent&) override;
@@ -21,7 +22,7 @@ struct Knob : juce::Component, juce::SettableTooltipClient {
 struct UndoArrow : juce::Button { bool redo; explicit UndoArrow(bool r) : juce::Button(r ? "redo" : "undo"), redo(r) {}
     void paintButton(juce::Graphics&, bool over, bool down) override; };
 
-class ArrangePanel;
+class ArrangePanel; class ToolPanel;
 class DigivertEditor : public juce::AudioProcessorEditor, public juce::FileDragAndDropTarget, private juce::Timer {
 public:
     explicit DigivertEditor(DigivertProcessor&);
@@ -38,6 +39,13 @@ public:
     void showPanel(int view);                        // -1 = hide (back to the track pages)
     int panelView() const;
     ArrangePanel* panel() { return arrange.get(); }
+    ToolPanel* tools() { return toolPanel.get(); }
+    // stage 5.2: knob menu (lock on all trigs...), track menu (copy / paste / swap), transforms
+    void knobMenu(int i); void knobMenuResult(int pid, int r);
+    void trackMenu(int t); void trackMenuResult(int t, int r);
+    void transformMenu(); void transform(int op, bool wholeTrack);
+    void lockAll(int pid, float v, bool wholeTrack); void clearParamLocks(int pid);
+    juce::TextButton xformBtn{"TRANSFORM"}, editInstBtn{"EDIT INSTRUMENT"};
     juce::Rectangle<int> muteRect(int t) const { return {182, 70 + t * 38 + 6, 24, 22}; }
     juce::Rectangle<int> arpRect(int i) const { return {230 + i * 60, 428, 56, 110}; }
     bool arpEditorVisible() const { return page == 0 && track < 8 && std::min(sub, numSub() - 1) == 1 && stepSel < 0; }
@@ -113,6 +121,7 @@ private:
     UndoArrow undoBtn{false}, redoBtn{true};
     juce::TextButton ptnBtn{"PTN A01"}, songBtn{"SONG"}, smplBtn{"SAMPLER"}, presetBtn{"PRESET"}, savePresetBtn{"SAVE"}, bakeBtn{"MAKE TRIGS"};
     std::unique_ptr<ArrangePanel> arrange;
+    std::unique_ptr<ToolPanel> toolPanel;
     int arpDrag = -1;
     Knob knobs[8], stepKnobs[9], swing;
     std::unique_ptr<juce::FileChooser> chooser;

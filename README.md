@@ -3,6 +3,16 @@
 One plugin that works like a Digitakt II and a Tonverk together (own name and look; no Elektron samples, firmware or artwork).
 Feature map: https://claude.ai/artifact/RaDm9hCppWD5Z9fUdm2e2S
 
+## Stage 5.2: instrument editor, Recorder, transforms and track tools (built around owners' complaints)
+- **Instrument editor** (SRC > last page > EDIT INSTRUMENT, for Multi Player and Subtracks): pick a subtrack or zone, velocity layers drawn as a bar with their numbers (up to 16, drag the borders, VEL LO / VEL HI, SPLIT EVENLY), round robins with LEVEL and TUNE per sample, RR mode, ADD SAMPLES / ADD AS LAYERS, drop files on a subtrack box, NEW EMPTY KIT, LOAD SFZ / FOLDER into one subtrack (layers and round robins come along), FOLLOW KEY, LOOP ON RELEASE, EXPORT SFZ.
+- **Zoomable waveform** with START / END / LOOP markers, SNAP TO ZERO, crossfade, and AUTO LOOP (finds a loop on whole periods near the end).
+- Subtracks keep **per-step sample locks**, and SROUT has an **FX 1** only option.
+- **Recorder** (SAMPLER > RECORDER): input stereo / L / R / mono sum, the mix, any track or bus; length in steps or MAX; start at once, on THRESHOLD (the meter and the trigger read the same signal, so the line is exact) or on FL's play; NORMALIZE is optional; zoomable trim; save to the track, a subtrack, a wavetable or the pool.
+- **Auto Sampler**: each note lined up on its own onset (fixes notes starting late), silent notes reported, NORMALIZE (same gain for every take) and AUTO LOOP options.
+- **Transforms** (TRANSFORM, page or whole track): random velocity in a range, ramps, accents, random octave, humanize, random probability, shift, reverse, reset, clear locks.
+- **Knob right-click**: lock the value on every trig of the page or track, clear that knob's locks, reset. **Track right-click**: copy, paste, swap with another track (every pattern), clear.
+- Comb filter FREQ shows the note it rings at, and Ctrl-drag snaps it to octaves of C.
+
 ## Stage 5.1: from Elektron's OS 1.5 / Wavefinder / Subtracks / sampling videos and Digitakt II OS 1.10
 - Track SETUP > CONTROLS (Tonverk 11.1.13-18): key tracking, velocity (per subtrack on Subtracks), pitch bend, aftertouch, mod wheel (CC 1), breath (CC 2), each with 4 destinations and bipolar depth. PB.DEP (SETUP 2) bends the pitch with FL's pitch bend.
 - Digitakt II filter machines (FLTR 2 > FILTER): MULTI-MODE, LOWPASS 4, EQ, COMB-, COMB+, LEGACY.

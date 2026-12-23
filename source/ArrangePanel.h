@@ -30,7 +30,7 @@ public:
     juce::TextButton trans[4], editChain{"EDIT CHAIN"}, playChain{"PLAY CHAIN"}, clearChain{"CLEAR CHAIN"}, chainToSong{"CHAIN > SONG"},
         memo{"MEMORIZE"}, recall{"RECALL"}, muteG{"GLOBAL"}, muteP{"PATTERN"}, chordBtn{"CHORD"},
         songMode{"PLAY SONG"}, loopBtn{"END: LOOP"}, insRow{"INSERT ROW"}, delRow{"DELETE ROW"}, copyRow{"COPY ROW"}, pasteRow{"PASTE ROW"}, fromChain{"FROM CHAIN"},
-        asTest{"TEST NOTE"}, asGo{"START"}, asStop{"CANCEL"};
+        asTest{"TEST NOTE"}, asGo{"START"}, asStop{"CANCEL"}, asRec{"RECORDER"}, asNorm{"NORMALIZE"}, asLoop{"AUTO LOOP"};
     Knob change, reset, guide, root, scale, shape;
     Knob asK[8];
     juce::TextEditor asName;

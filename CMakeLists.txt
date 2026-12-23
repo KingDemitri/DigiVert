@@ -40,7 +40,7 @@ juce_add_plugin(Digivert
     COPY_PLUGIN_AFTER_BUILD FALSE)
 
 juce_generate_juce_header(Digivert)
-target_sources(Digivert PRIVATE source/PluginProcessor.cpp source/PluginEditor.cpp source/Arrange.cpp source/ArrangePanel.cpp)
+target_sources(Digivert PRIVATE source/PluginProcessor.cpp source/PluginEditor.cpp source/Arrange.cpp source/ArrangePanel.cpp source/Tools.cpp source/ToolPanel.cpp)
 target_include_directories(Digivert PRIVATE dsp source)
 target_compile_definitions(Digivert PUBLIC
     JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0 JUCE_DISPLAY_SPLASH_SCREEN=0)
@@ -61,7 +61,7 @@ if(DIGIVERT_BUILD_TESTS)
 
     juce_add_console_app(DigivertTest PRODUCT_NAME "DigivertTest")
     juce_generate_juce_header(DigivertTest)
-    target_sources(DigivertTest PRIVATE tests/PluginTest.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/Arrange.cpp source/ArrangePanel.cpp)
+    target_sources(DigivertTest PRIVATE tests/PluginTest.cpp source/PluginProcessor.cpp source/PluginEditor.cpp source/Arrange.cpp source/ArrangePanel.cpp source/Tools.cpp source/ToolPanel.cpp)
     target_include_directories(DigivertTest PRIVATE dsp source)
     target_compile_definitions(DigivertTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JucePlugin_Name="Digivert"
         JUCE_STANDALONE_APPLICATION=0 JUCE_MODAL_LOOPS_PERMITTED=1)

@@ -119,7 +119,13 @@ ArrangePanel::ArrangePanel(DigivertEditor& e, DigivertProcessor& p) : ed(e), pro
     asTest.setTooltip("Plays one C4 through the instrument and measures LATENCY and RELEASE. Do this first, with FL playing or stopped.");
     asGo.setTooltip(kAsHelp);
     asStop.setTooltip("Stop sampling.");
-    for (auto* b : {&asTest, &asGo, &asStop}) addChildComponent(b);
+    for (auto* b : {&asTest, &asGo, &asStop, &asRec, &asNorm, &asLoop}) addChildComponent(b);
+    asRec.onClick = [this] { ed.showPanel(4); };
+    asRec.setTooltip("The Recorder: record Digivert's input, the mix, a track or a bus, trim it and put it on a track, a subtrack, a wavetable or the pool.");
+    asNorm.onClick = [this] { proc.as.normalize = !proc.as.normalize; refreshButtons(); };
+    asNorm.setTooltip("NORMALIZE: raise every sample by the same amount so the loudest one peaks at -1 dBFS. Soft layers stay softer than loud ones. Turn off to keep the instrument's own level.");
+    asLoop.onClick = [this] { proc.as.autoLoop = !proc.as.autoLoop; refreshButtons(); };
+    asLoop.setTooltip("AUTO LOOP: find a smooth loop in the held part of each sample, so notes can be held longer than they were sampled. Best for sustained sounds (pads, organs, strings).");
 
     // layout
     for (int i = 0; i < 4; ++i) trans[i].setBounds(110 + i * 150, 208, 144, 32);
@@ -132,6 +138,7 @@ ArrangePanel::ArrangePanel(DigivertEditor& e, DigivertProcessor& p) : ed(e), pro
     copyRow.setBounds(514, 52, 110, 32); pasteRow.setBounds(630, 52, 110, 32); fromChain.setBounds(746, 52, 150, 32);
     for (int i = 0; i < 8; ++i) asK[i].setBounds(i * 120, 8, 116, 120);
     asName.setBounds(70, 140, 220, 32); asTest.setBounds(300, 140, 130, 32); asGo.setBounds(436, 140, 130, 32); asStop.setBounds(572, 140, 100, 32);
+    asNorm.setBounds(680, 140, 110, 32); asLoop.setBounds(796, 140, 110, 32); asRec.setBounds(806, 646, 150, 36);
     setView(V_PATTERN);
     startTimerHz(15);
 }
@@ -143,11 +150,13 @@ void ArrangePanel::setView(int v) {
     for (juce::Component* c : std::initializer_list<juce::Component*>{&editChain, &playChain, &clearChain, &chainToSong, &memo, &recall, &muteG, &muteP, &chordBtn, &change, &reset, &guide, &root, &scale, &shape}) c->setVisible(P);
     for (juce::Component* c : std::initializer_list<juce::Component*>{&songMode, &loopBtn, &insRow, &delRow, &copyRow, &pasteRow, &fromChain}) c->setVisible(S);
     for (auto& k : asK) k.setVisible(A);
-    for (juce::Component* c : std::initializer_list<juce::Component*>{&asName, &asTest, &asGo, &asStop}) c->setVisible(A);
+    for (juce::Component* c : std::initializer_list<juce::Component*>{&asName, &asTest, &asGo, &asStop, &asRec, &asNorm, &asLoop}) c->setVisible(A);
     refreshButtons(); repaint();
 }
 
 void ArrangePanel::refreshButtons() {
+    asNorm.setColour(juce::TextButton::buttonColourId, proc.as.normalize ? pal::accent.withAlpha(0.8f) : pal::panel2);
+    asLoop.setColour(juce::TextButton::buttonColourId, proc.as.autoLoop ? pal::accent.withAlpha(0.8f) : pal::panel2);
     const int tm = proc.engine.transMode.load();
     for (int i = 0; i < 4; ++i) trans[i].setColour(juce::TextButton::buttonColourId, i == tm ? pal::accent.withAlpha(0.8f) : pal::panel2);
     muteG.setColour(juce::TextButton::buttonColourId, proc.muteMode == 0 ? pal::accent.withAlpha(0.8f) : pal::panel2);

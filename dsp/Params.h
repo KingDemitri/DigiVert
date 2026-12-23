@@ -160,7 +160,7 @@ inline const ParamDef kParams[NUM_P] = {
     {"algo","ALGO",0,2,1,PG_SRC,true,"Stretcher algorithm. RPTCH: changes speed and pitch together (no artefacts, TUNE ignored). BEAT: for drum loops, keeps hits sharp. TONAL: for notes and chords, keeps pitch smooth."},
     {"sync","SYNC",0,256,16,PG_SRC,true,"Stretcher: fit start to end into this many sequencer steps at the current tempo (16 = one bar). OFF = stretch freely with STRC."},
     {"strc","STRC",0,127,106,PG_SRC,false,"Stretcher speed. SYNC OFF: free speed from 1/32x to 2x. SYNC on: steps through x1/8, x1/4, x1/2, x1 and x2 of the synced length."},
-    {"srout","S.ROUT",0,3,0,PG_FX,true,"Subtrack routing into the track's insert effects: FX 1+2, FX 2 only, NO FX, or OFF (only what goes to the sends is heard)."},
+    {"srout","S.ROUT",0,4,0,PG_FX,true,"Subtrack routing into the track's insert effects: FX 1+2, FX 2 only, NO FX, OFF (only what goes to the sends is heard), or FX 1 only (Digivert runs a second copy of FX 1 for it, so it costs a little more CPU)."},
     {"choke","CHOKE",0,2,0,PG_SETUP,true,"Subtrack choke group A or B: playing one subtrack in a group cuts off the others in that group (like an open and closed hi-hat)."},
 
     {"dens","DENS",0,127,64,PG_SRC,false,"Grain density. RAND mode: the chance that each grain plays. SYNC mode: works with SIZE to set how often grains start, as a note value at the project tempo (more density = faster; hold Ctrl or Alt while dragging to snap to steps of 16). OSC mode: how much grains overlap (0 = all together, 64 = about half, 127 = one after another)."},
@@ -416,7 +416,7 @@ inline const float kBars[14] = {1.0f/16, 1.0f/8, 0.25f, 0.5f, 1, 2, 3, 4, 6, 8, 
 inline const char* kBarsNames[14] = {"1/16","1/8","1/4","1/2","1","2","3","4","6","8","12","16","24","32"};
 inline const char* kSmodNames[4] = {"FWD","REV","FWD LOOP","REV LOOP"};
 inline const char* kAlgoNames[3] = {"RPTCH","BEAT","TONAL"};
-inline const char* kSroutNames[4] = {"FX 1+2","FX 2","NO FX","OFF"};
+inline const char* kSroutNames[5] = {"FX 1+2","FX 2","NO FX","OFF","FX 1"};   // FX 1 appended (Tonverk users asked for FX 1 alone)
 inline const char* kChokeNames[3] = {"NONE","A","B"};
 inline const char* kRrNames[5] = {"FWD","PING-PONG","REV","RANDOM","RND NO REP"};
 constexpr int WTPOOL = 128, NUM_FACTORY_WT = 8;

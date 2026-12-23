@@ -1,5 +1,6 @@
 #include "PluginEditor.h"
 #include "ArrangePanel.h"
+#include "ToolPanel.h"
 using namespace dv;
 
 static const char* kTrackNames[NUM_TRACKS] = {"TRACK 1","TRACK 2","TRACK 3","TRACK 4","TRACK 5","TRACK 6","TRACK 7","TRACK 8",
@@ -30,7 +31,7 @@ void Knob::paint(juce::Graphics& g) {
     g.drawFittedText(fmt ? fmt(v) : juce::String(v, 1), r.removeFromBottom(24).toNearestInt(), juce::Justification::centred, 1);
 }
 void Knob::mouseDown(const juce::MouseEvent& e) {
-    if (e.mods.isPopupMenu()) { if (onClear) onClear(); repaint(); return; }
+    if (e.mods.isPopupMenu()) { if (onMenu) onMenu(); else if (onClear) onClear(); repaint(); return; }
     dragStart = (float)e.position.y; startVal = get ? get() : 0;
 }
 void Knob::mouseDrag(const juce::MouseEvent& e) {
@@ -38,7 +39,9 @@ void Knob::mouseDrag(const juce::MouseEvent& e) {
     const float range = hi - lo, per = e.mods.isShiftDown() ? 800.0f : 200.0f;
     float v = startVal + (dragStart - (float)e.position.y) / per * range;
     if (discrete) v = std::round(v);
-    if (snap > 0 && (e.mods.isCtrlDown() || e.mods.isAltDown() || e.mods.isCommandDown())) v = std::min(hi, std::round(v / snap) * snap);
+    const bool snapKey = e.mods.isCtrlDown() || e.mods.isAltDown() || e.mods.isCommandDown();
+    if (snap > 0 && snapKey) v = std::min(hi, std::round(v / snap) * snap);
+    if (!snapPts.empty() && snapKey) { float best = snapPts[0]; for (float sp : snapPts) if (std::fabs(sp - v) < std::fabs(best - v)) best = sp; v = best; }
     set(juce::jlimit(lo, hi, v)); repaint();
 }
 void Knob::mouseDoubleClick(const juce::MouseEvent&) { if (set) { set(def); repaint(); } }
@@ -71,7 +74,7 @@ DigivertEditor::DigivertEditor(DigivertProcessor& p) : AudioProcessorEditor(p), 
     content.addChildComponent(bakeBtn);
     ptnBtn.onClick = [this] { showPanel(panelView() == 0 ? -1 : 0); };
     songBtn.onClick = [this] { showPanel(panelView() == 1 ? -1 : 1); };
-    smplBtn.onClick = [this] { showPanel(panelView() == 2 ? -1 : 2); };
+    smplBtn.onClick = [this] { const int pv = panelView(); showPanel(pv == 2 || pv == 4 ? -1 : 2); };
     presetBtn.onClick = [this] { presetMenu(); };
     savePresetBtn.onClick = [this] { savePresetDialog(); };
     bakeBtn.onClick = [this] { bakeEuclid(); };
@@ -119,6 +122,13 @@ DigivertEditor::DigivertEditor(DigivertProcessor& p) : AudioProcessorEditor(p), 
     rrBtn.setTooltip("Round robin: when a velocity layer holds several samples, which one plays next: forward, ping-pong, reverse, random, or random without repeating.");
     arrange = std::make_unique<ArrangePanel>(*this, proc);
     content.addChildComponent(*arrange);
+    toolPanel = std::make_unique<ToolPanel>(*this, proc);
+    content.addChildComponent(*toolPanel);
+    for (auto* b : {&xformBtn, &editInstBtn}) content.addChildComponent(b);
+    xformBtn.onClick = [this] { transformMenu(); };
+    xformBtn.setTooltip("Change many trigs at once on this page or the whole track: random velocity (in a range you pick), velocity ramps, random octaves, humanized timing, shifting and reversing. Undo with Ctrl+Z.");
+    editInstBtn.onClick = [this] { showPanel(3); };
+    editInstBtn.setTooltip("Open the instrument editor: velocity layers, round robins with level and tune per sample, start / end / loop points with a zoomable waveform, auto loop, and SFZ export.");
     help.setClickingTogglesState(true); fillBtn.setClickingTogglesState(true);
     help.onClick = [this] { toggleHelp(); };
     undoBtn.onClick = [this] { proc.undo(); refreshKnobs(); content.repaint(); };
@@ -195,6 +205,7 @@ DigivertEditor::DigivertEditor(DigivertProcessor& p) : AudioProcessorEditor(p), 
         k.set = [this, i](float v) { const int pid = knobParam(i); if (pid >= 0) setParamValue(pid, v); };
         k.isLocked = [this, i] { const int pid = knobParam(i); return stepSel >= 0 && pid >= 0 && laneSteps()[stepSel].findLock(pid) != nullptr; };
         k.onClear = [this, i] { const int pid = knobParam(i); if (stepSel >= 0 && pid >= 0) { laneSteps()[stepSel].clearLock(pid); proc.patternChanged(); } };
+        k.onMenu = [this, i] { knobMenu(i); };
         k.fmt = [this, i](float v) { return fmtParam(knobParam(i), v); };
     }
     if (props.getUserSettings()->getBoolValue("help", false)) { help.setToggleState(true, juce::dontSendNotification); toggleHelp(); }
@@ -394,6 +405,11 @@ juce::String DigivertEditor::fmtParam(int p, float v) const {
     const int iv = (int)std::round(v);
     switch (p) {
         case NOTE: return juce::MidiMessage::getMidiNoteName(iv, true, true, 4);
+        case FREQ: { const float hz = knobHz(v); juce::String r = hz >= 1000 ? juce::String(hz / 1000.0f, 2) + " kHz" : juce::String((int)std::lround(hz)) + " Hz";
+            if (track < 8) { const int fm = (int)proc.getParam(track, FMACH);   // comb: show the note it rings at
+                if (fm == 3 || fm == 4) { const double nn = 69.0 + 12.0 * std::log2(hz / 440.0); const int ni = (int)std::lround(nn); const int cents = (int)std::lround((nn - ni) * 100);
+                    r = juce::MidiMessage::getMidiNoteName(ni, true, true, 4) + (cents ? (cents > 0 ? " +" : " ") + juce::String(cents) + "c" : juce::String()); } }
+            return r; }
         case LEN: return iv >= 128 ? juce::String("INF") : juce::String(v / 8.0f, 3) + " st";
         case PROB: return juce::String(iv) + "%";
         case PORT: case MRST: case REUSE: return iv ? "ON" : "OFF";
@@ -432,7 +448,7 @@ juce::String DigivertEditor::fmtParam(int p, float v) const {
         case STRC: { const int sync = (int)std::round(const_cast<DigivertEditor*>(this)->paramValue(SYNC));
             if (sync > 0) { static const char* d[5] = {"x1/8", "x1/4", "x1/2", "x1", "x2"}; return d[juce::jlimit(0, 4, (int)std::lround((v - 106.0f) / 21.0f) + 3)]; }
             return juce::String(std::pow(2.0, v / 127.0 * 6.0 - 5.0), 3) + "x"; }
-        case SROUT: return kSroutNames[juce::jlimit(0, 3, iv)];
+        case SROUT: return kSroutNames[juce::jlimit(0, 4, iv)];
         case CHOKE: return kChokeNames[juce::jlimit(0, 2, iv)];
         case ARPM: return kArpModes[juce::jlimit(0, 5, iv)];
         case ASPD: return kArpDivNames[juce::jlimit(0, 9, iv)];
@@ -491,6 +507,10 @@ void DigivertEditor::refreshKnobs() {
         auto& k = knobs[i]; const int p = knobParam(i);
         if (p < 0) { k.name = {}; k.set = nullptr; k.setTooltip({}); k.repaint(); continue; }
         k.lo = kParams[p].lo; k.hi = kParams[p].hi; k.def = Engine::defVal(track, p); k.discrete = kParams[p].discrete; k.name = kParams[p].name; k.snap = (p == DENS || p == GSIZ) ? 16.0f : 0.0f;
+        k.snapPts.clear();
+        if (p == FREQ && track < 8) { const int fm = (int)proc.getParam(track, FMACH);
+            if (fm == 3 || fm == 4) for (int oct = 0; oct < 11; ++oct) { const double hz = 16.3516 * std::pow(2.0, oct);   // C0..C10 (Tonverk: FUNC snaps comb FREQ to octaves of C)
+                const float kv = (float)(127.0 / 10.0 * std::log2(hz / 20.0)); if (kv >= 0 && kv <= 127) k.snapPts.push_back(kv); } }
         juce::String tip = kParams[p].help;
         if ((p == RESO || p == FTYP) && track < 8) {   // the filter machine renames these two knobs
             const int fm = (int)proc.getParam(track, FMACH);
@@ -535,7 +555,8 @@ void DigivertEditor::refreshKnobs() {
     for (auto& k : knobs) k.setVisible(!wv);
     for (auto* b : {&cntDown, &cntUp, &transBtn, &gridBtn}) b->setVisible(wv && sliceM);
     linBtn.setVisible(wv && (sliceM || gridM)); rndBtn.setVisible(wv && (sliceM || gridM));
-    instBtn.setVisible(wv && instM); rrBtn.setVisible(wv && instM);
+    instBtn.setVisible(wv && instM); rrBtn.setVisible(wv && instM); editInstBtn.setVisible(wv && instM);
+    xformBtn.setVisible(panelView() < 0 && kindOf(track) == TK_AUDIO);
     const bool wtM = isWtMachine(mach);
     for (int o = 0; o < 2; ++o) {
         const bool show = wv && wtM && (o == 0 || mach == M_WAVEFINDER);
@@ -576,6 +597,8 @@ void DigivertEditor::layout() {
     ptnBtn.setBounds(350, 12, 116, 34); songBtn.setBounds(472, 12, 84, 34); smplBtn.setBounds(562, 12, 96, 34);
     presetBtn.setBounds(12, 728, 98, 28); savePresetBtn.setBounds(114, 728, 98, 28); bakeBtn.setBounds(1060, 108, 130, 28);
     if (arrange) arrange->setBounds(230, 62, ArrangePanel::PW, ArrangePanel::PH);
+    if (toolPanel) toolPanel->setBounds(230, 62, ToolPanel::PW, ToolPanel::PH);
+    xformBtn.setBounds(1090, 600, 100, 28); editInstBtn.setBounds(646, 352, 200, 36);
     fillBtn.setBounds(940, 12, 90, 34); swing.setBounds(840, 2, 90, 54);
     loadBtn.setBounds(12, 690, 98, 34); kitBtn.setBounds(114, 690, 98, 34);
     for (int i = 0; i < 8; ++i) knobs[i].setBounds(230 + (i % 4) * 240, 142 + (i / 4) * 128, 234, 124);
@@ -597,7 +620,7 @@ void DigivertEditor::Content::paint(juce::Graphics& g) {
     auto& e = ed; auto& pr = e.proc;
     g.fillAll(pal::bg);
     g.setColour(pal::accent); g.setFont(juce::FontOptions(30.0f, juce::Font::bold)); g.drawText("DIGIVERT", 14, 10, 220, 40, juce::Justification::centredLeft);
-    g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("stage 5.1 build", 196, 22, 140, 20, juce::Justification::centredLeft);
+    g.setColour(pal::dim); g.setFont(juce::FontOptions(14.0f)); g.drawText("stage 5.2 build", 196, 22, 140, 20, juce::Justification::centredLeft);
     {   // what's playing: pattern / chain / song position
         juce::String ms; const int md = pr.mode();
         if (md == DigivertProcessor::MODE_SONG) { const int r = pr.songRow(); ms = "SONG " + juce::String(pr.curSong + 1) + (pr.engine.songEnded.load() ? "  END" : r >= 0 ? "  ROW " + juce::String(r + 1) + "/" + juce::String((int)pr.songs[pr.curSong].rows.size()) : juce::String()); }
@@ -765,7 +788,7 @@ void DigivertEditor::Content::mouseDown(const juce::MouseEvent& ev) {
     auto& e = ed; const auto p = ev.getPosition();
     e.proc.noteUserActivity();
     for (int t = 0; t < NUM_TRACKS; ++t) if (e.muteRect(t).contains(p)) { e.proc.toggleMute(t); repaint(); return; }
-    for (int t = 0; t < NUM_TRACKS; ++t) if (e.trackRect(t).contains(p)) { e.selectTrack(t); return; }
+    for (int t = 0; t < NUM_TRACKS; ++t) if (e.trackRect(t).contains(p)) { e.selectTrack(t); if (ev.mods.isPopupMenu()) e.trackMenu(t); return; }
     if (e.ctlPageVisible()) for (int i = 0; i < 6; ++i) if (e.ctlSrcRect(i).contains(p)) { e.ctlSrc = i; e.refreshKnobs(); repaint(); return; }
     if (e.arpEditorVisible()) for (int i = 0; i < 16; ++i) if (e.arpRect(i).contains(p)) {
         if (ev.mods.isPopupMenu()) { const int m = (int)e.proc.getParam(e.track, AMSK) ^ (1 << i); e.proc.setParam(e.track, AMSK, (float)m); }
@@ -921,7 +944,7 @@ void DigivertEditor::timerCallback() {
         const int pv = panelView();
         ptnBtn.setColour(juce::TextButton::buttonColourId, pv == 0 ? pal::accent.withAlpha(0.8f) : pal::panel2);
         songBtn.setColour(juce::TextButton::buttonColourId, pv == 1 ? pal::accent.withAlpha(0.8f) : proc.mode() == DigivertProcessor::MODE_SONG ? pal::play.withAlpha(0.5f) : pal::panel2);
-        smplBtn.setColour(juce::TextButton::buttonColourId, pv == 2 ? pal::accent.withAlpha(0.8f) : pal::panel2);
+        smplBtn.setColour(juce::TextButton::buttonColourId, pv == 2 || pv == 4 ? pal::accent.withAlpha(0.8f) : pal::panel2);
         presetBtn.setEnabled(track < 8); savePresetBtn.setEnabled(track < 8);
         bakeBtn.setVisible(pv < 0 && eucPageVisible() && proc.getParam(track, EUC) >= 0.5f);
         content.repaint(330, 0, 520, 60); }
@@ -930,11 +953,118 @@ void DigivertEditor::timerCallback() {
 }
 
 // ---------------- stage 5 ----------------
-int DigivertEditor::panelView() const { return arrange && arrange->isVisible() ? arrange->view() : -1; }
+int DigivertEditor::panelView() const {
+    if (toolPanel && toolPanel->isVisible()) return toolPanel->view();
+    return arrange && arrange->isVisible() ? arrange->view() : -1; }
 void DigivertEditor::showPanel(int v) {
-    if (!arrange) return;
-    if (v < 0) { arrange->setVisible(false); refreshKnobs(); content.repaint(); return; }
-    arrange->setView(v); arrange->setVisible(true); arrange->toFront(false); content.repaint();
+    if (!arrange || !toolPanel) return;
+    if (v < 0) { arrange->setVisible(false); toolPanel->setVisible(false); refreshKnobs(); content.repaint(); return; }
+    if (v >= ToolPanel::V_INST) { arrange->setVisible(false); toolPanel->setView(v); toolPanel->setVisible(true); toolPanel->toFront(false); }
+    else { toolPanel->setVisible(false); arrange->setView(v); arrange->setVisible(true); arrange->toFront(false); }
+    refreshKnobs(); content.repaint();
+}
+
+// ---------------- stage 5.2: knob menu, track menu, transforms ----------------
+// Requested by Digitakt / Tonverk owners: put one value on every trig at once (instead of locking trig by trig),
+// and clear one parameter's locks without losing the others.
+void DigivertEditor::knobMenu(int i) {
+    const int pid = knobParam(i); if (pid < 0) return;
+    const bool audio = kindOf(track) == TK_AUDIO;
+    juce::PopupMenu m;
+    m.addSectionHeader(juce::String(kParams[pid].name) + " = " + fmtParam(pid, paramValue(pid)));
+    m.addItem(1, "Clear this step's lock", stepSel >= 0 && laneSteps()[stepSel].findLock(pid) != nullptr);
+    m.addItem(2, "Lock this value on every trig on this page", audio);
+    m.addItem(3, "Lock this value on every trig of the track", audio);
+    m.addItem(4, "Clear this knob's locks on the whole track", audio);
+    m.addSeparator();
+    m.addItem(5, "Reset to default");
+    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&knobs[i]), [safe = juce::Component::SafePointer<DigivertEditor>(this), pid](int r) { if (safe && r > 0) safe->knobMenuResult(pid, r); });
+}
+void DigivertEditor::knobMenuResult(int pid, int r) {
+    const float v = paramValue(pid);
+    if (r == 1 && stepSel >= 0) { laneSteps()[stepSel].clearLock(pid); proc.patternChanged(); }
+    else if (r == 2 || r == 3) lockAll(pid, v, r == 3);
+    else if (r == 4) clearParamLocks(pid);
+    else if (r == 5) { if (stepSel >= 0) { laneSteps()[stepSel].clearLock(pid); proc.patternChanged(); } else setParamValue(pid, Engine::defVal(track, pid)); }
+    proc.noteUserActivity(); refreshKnobs(); content.repaint();
+}
+void DigivertEditor::lockAll(int pid, float v, bool wholeTrack) {
+    auto* st = laneSteps(); const int L = std::max<int>(1, proc.uiPat.t[track].length);
+    const int a = wholeTrack ? 0 : seqPage * 16, b = wholeTrack ? L : std::min(L, a + 16);
+    for (int s = a; s < b; ++s) if (st[s].kind == 1) st[s].setLock(pid, v);
+    proc.patternChanged();
+}
+void DigivertEditor::clearParamLocks(int pid) {
+    auto* st = laneSteps();
+    for (int s = 0; s < MAX_STEPS; ++s) { st[s].clearLock(pid); if (st[s].kind == 2 && st[s].nLocks == 0) st[s] = Step(); }
+    proc.patternChanged();
+}
+
+void DigivertEditor::trackMenu(int t) {
+    juce::PopupMenu m, sw;
+    m.addSectionHeader(kTrackNames[t]);
+    m.addItem(1, "Copy track (sound + sequence)");
+    m.addItem(2, "Paste track", proc.hasTrackClip());
+    for (int o = 0; o < NUM_TRACKS; ++o) if (o != t && kindOf(o) == kindOf(t)) sw.addItem(100 + o, kTrackNames[o]);
+    m.addSubMenu("Swap with", sw);
+    m.addSeparator();
+    m.addItem(3, "Clear this track's sequence");
+    m.showMenuAsync(juce::PopupMenu::Options(), [safe = juce::Component::SafePointer<DigivertEditor>(this), t](int r) { if (safe && r > 0) safe->trackMenuResult(t, r); });
+}
+void DigivertEditor::trackMenuResult(int t, int r) {
+    if (r == 1) proc.copyTrack(t);
+    else if (r == 2) proc.pasteTrack(t);
+    else if (r == 3) { auto& ts = proc.uiPat.t[t]; for (auto& s : ts.steps) s = Step(); if (t < 8) for (auto& lane : proc.uiPat.sub[t]) for (auto& s : lane) s = Step(); proc.patternChanged(); }
+    else if (r >= 100) { const int o = r - 100; if (proc.swapTracks(t, o)) selectTrack(o); }
+    proc.noteUserActivity(); refreshKnobs(); content.repaint();
+}
+
+void DigivertEditor::transformMenu() {
+    juce::PopupMenu m;
+    auto ops = [](juce::PopupMenu& p, int base) {
+        p.addItem(base + 0, "Random velocity: soft (30-80)"); p.addItem(base + 1, "Random velocity: medium (60-110)"); p.addItem(base + 2, "Random velocity: hard (90-127)"); p.addItem(base + 3, "Random velocity: full (1-127)");
+        p.addItem(base + 4, "Random velocity: around current +/-15");
+        p.addSeparator();
+        p.addItem(base + 5, "Velocity ramp up"); p.addItem(base + 6, "Velocity ramp down"); p.addItem(base + 7, "Accent every 4th step");
+        p.addSeparator();
+        p.addItem(base + 8, "Random octave (+/-1)"); p.addItem(base + 9, "Humanize timing (small micro-timing nudges)"); p.addItem(base + 10, "Random probability (50-100%)");
+        p.addSeparator();
+        p.addItem(base + 11, "Shift trigs left"); p.addItem(base + 12, "Shift trigs right"); p.addItem(base + 13, "Reverse");
+        p.addSeparator();
+        p.addItem(base + 14, "Reset velocity, timing and probability"); p.addItem(base + 15, "Clear every lock"); };
+    juce::PopupMenu pageM, whole; ops(pageM, 1000); ops(whole, 2000);
+    m.addSubMenu("This page (steps " + juce::String(seqPage * 16 + 1) + "-" + juce::String(seqPage * 16 + 16) + ")", pageM);
+    m.addSubMenu("Whole track", whole);
+    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&xformBtn), [safe = juce::Component::SafePointer<DigivertEditor>(this)](int r) { if (safe && r >= 1000) safe->transform(r % 1000, r >= 2000); });
+}
+void DigivertEditor::transform(int op, bool wholeTrack) {
+    if (kindOf(track) != TK_AUDIO) return;
+    auto* st = laneSteps(); const int L = std::max<int>(1, proc.uiPat.t[track].length);
+    const int a = wholeTrack ? 0 : std::min(L - 1, seqPage * 16), b = wholeTrack ? L : std::min(L, a + 16);
+    juce::Random rnd;
+    std::vector<int> trig; for (int s = a; s < b; ++s) if (st[s].kind == 1) trig.push_back(s);
+    const int n = (int)trig.size();
+    auto velOf = [&](const Step& s) { return s.vel == NONE8 ? (int)std::lround(proc.getParam(track, VEL)) : (int)s.vel; };
+    static const int vr[4][2] = {{30, 80}, {60, 110}, {90, 127}, {1, 127}};
+    switch (op) {
+        case 0: case 1: case 2: case 3: for (int s : trig) st[s].vel = (uint8_t)(vr[op][0] + rnd.nextInt(vr[op][1] - vr[op][0] + 1)); break;
+        case 4: for (int s : trig) st[s].vel = (uint8_t)juce::jlimit(1, 127, velOf(st[s]) + rnd.nextInt(31) - 15); break;
+        case 5: case 6: for (int i = 0; i < n; ++i) { const float f = n > 1 ? (float)i / (float)(n - 1) : 1.0f; st[trig[(size_t)i]].vel = (uint8_t)juce::jlimit(1, 127, (int)std::lround(op == 5 ? 30 + 97 * f : 127 - 97 * f)); } break;
+        case 7: for (int s : trig) st[s].vel = (uint8_t)((s % 4) == 0 ? 120 : 75); break;
+        case 8: for (int s : trig) { const int base = st[s].notes[0] == NONE8 ? (int)std::lround(proc.getParam(track, NOTE)) : st[s].notes[0];
+                    const int nn = juce::jlimit(0, 127, base + 12 * (rnd.nextInt(3) - 1)); st[s].notes[0] = (uint8_t)nn; } break;
+        case 9: for (int s : trig) st[s].micro = (int8_t)juce::jlimit(-23, 23, rnd.nextInt(7) - 3); break;
+        case 10: for (int s : trig) st[s].prob = (uint8_t)(50 + rnd.nextInt(51)); break;
+        case 11: case 12: case 13: {
+            std::vector<Step> tmp((size_t)(b - a)); for (int s = a; s < b; ++s) tmp[(size_t)(s - a)] = st[s];
+            const int w = b - a;
+            for (int s = a; s < b; ++s) { const int k = s - a; const int from = op == 11 ? (k + 1) % w : op == 12 ? (k + w - 1) % w : w - 1 - k; st[s] = tmp[(size_t)from]; }
+            break; }
+        case 14: for (int s : trig) { st[s].vel = NONE8; st[s].micro = 0; st[s].prob = NONE8; } break;
+        case 15: for (int s = a; s < b; ++s) { st[s].nLocks = 0; if (st[s].kind == 2) st[s] = Step(); } break;
+        default: break;
+    }
+    proc.patternChanged(); proc.noteUserActivity(); refreshKnobs(); content.repaint();
 }
 void DigivertEditor::bakeEuclid() {
     if (subMode()) return;

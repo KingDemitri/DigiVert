@@ -188,27 +188,6 @@ const std::vector<DigivertProcessor::FactoryPreset>& DigivertProcessor::factoryP
     static const std::vector<FactoryPreset> v = [] { std::vector<FactoryPreset> r; for (const auto& f : kFactory) r.push_back({f.cat, f.name}); return r; }();
     return v;
 }
-static void writeInst(juce::XmlElement& x, int t, const DigivertProcessor::InstSpec& sp) {
-    auto* ie = x.createNewChildElement("INST"); ie->setAttribute("t", t); ie->setAttribute("name", sp.name); ie->setAttribute("sub", sp.subtracks ? 1 : 0);
-    for (auto& z : sp.zones) { auto* ze = ie->createNewChildElement("Z"); ze->setAttribute("root", z.root);
-        for (auto& L : z.layers) { auto* le = ze->createNewChildElement("L"); le->setAttribute("lo", L.lo); le->setAttribute("hi", L.hi); le->setAttribute("rr", L.rr);
-            for (auto& r : L.regs) { auto* re = le->createNewChildElement("R"); re->setAttribute("path", r.path); re->setAttribute("root", r.root);
-                re->setAttribute("st", r.st); re->setAttribute("en", r.en); re->setAttribute("ls", r.ls); re->setAttribute("le", r.le); re->setAttribute("loop", r.loop ? 1 : 0);
-                re->setAttribute("xf", r.xf); re->setAttribute("lr", r.lorand); re->setAttribute("hr", r.hirand); } } }
-}
-static DigivertProcessor::InstSpec readInst(const juce::XmlElement& ie) {
-    DigivertProcessor::InstSpec sp; sp.name = ie.getStringAttribute("name"); sp.subtracks = ie.getIntAttribute("sub") != 0;
-    for (auto* ze : ie.getChildWithTagNameIterator("Z")) { DigivertProcessor::ZoneSpec z; z.root = ze->getIntAttribute("root", 60);
-        for (auto* le : ze->getChildWithTagNameIterator("L")) { DigivertProcessor::LayerSpec L; L.lo = le->getIntAttribute("lo", 0); L.hi = le->getIntAttribute("hi", 127); L.rr = juce::jlimit(0, 4, le->getIntAttribute("rr", 0));
-            for (auto* re : le->getChildWithTagNameIterator("R")) { DigivertProcessor::RegSpec r; r.path = re->getStringAttribute("path"); r.root = re->getIntAttribute("root", 60);
-                r.st = re->getDoubleAttribute("st", 0); r.en = re->getDoubleAttribute("en", -1); r.ls = re->getDoubleAttribute("ls", -1); r.le = re->getDoubleAttribute("le", -1);
-                r.loop = re->getIntAttribute("loop") != 0; r.xf = (float)re->getDoubleAttribute("xf", 0); r.lorand = (float)re->getDoubleAttribute("lr", -1); r.hirand = (float)re->getDoubleAttribute("hr", -1);
-                L.regs.push_back(r); }
-            z.layers.push_back(L); }
-        sp.zones.push_back(z); }
-    return sp;
-}
-
 juce::String DigivertProcessor::presetXml(int t) {
     juce::XmlElement x("DVPRESET"); x.setAttribute("version", 1); x.setAttribute("name", trackPresetName[t]);
     juce::String s;
@@ -221,7 +200,7 @@ juce::String DigivertProcessor::presetXml(int t) {
     const int slot = juce::jlimit(0, POOL - 1, (int)std::lround(engine.base[t][SLOT].load()));
     if (slot > 0) x.setAttribute("sample", poolPaths[slot]);
     for (int o = 0; o < 2; ++o) { const int w = juce::jlimit(0, WTPOOL - 1, (int)std::lround(engine.base[t][o ? WT2 : WT1].load())); x.setAttribute(o ? "wt2" : "wt1", w > 0 ? wtPaths[w] : juce::String()); }
-    if (!insts[t].empty()) writeInst(x, t, insts[t]);
+    if (!insts[t].empty()) writeInstXml(x, t, insts[t]);
     return x.toString();
 }
 
@@ -252,7 +231,7 @@ bool DigivertProcessor::applyPresetXml(int t, const juce::XmlElement& x) {
                      if (slot) setWt(slot, key, w, juce::File(key.startsWith("gen:") ? key.substring(4) : key).getFileNameWithoutExtension()); } }
         if (slot) engine.base[t][o ? WT2 : WT1].store((float)slot);
     }
-    if (auto* ie = x.getChildByName("INST")) { auto spec = readInst(*ie); if (buildInstrument(t, spec)) { const juce::ScopedLock l(stateLock); insts[t] = spec; } }
+    if (auto* ie = x.getChildByName("INST")) { auto spec = readInstXml(*ie); if (buildInstrument(t, spec)) { const juce::ScopedLock l(stateLock); insts[t] = spec; } }
     trackPresetName[t] = x.getStringAttribute("name");
     noteUserActivity();
     return true;
@@ -334,30 +313,55 @@ void DigivertProcessor::asFinish() {
     juce::String sfz; sfz << "// Digivert Auto Sampler\n";
     std::vector<int> notes; for (const auto& tk : asTakes) if (notes.empty() || notes.back() != tk.note) notes.push_back(tk.note);
     const int vels = juce::jlimit(1, 8, as.vels);
-    int written = 0;
+    // Each note is lined up on its own onset (users saw some auto-sampled notes start late or early with one fixed latency),
+    // silent notes are reported instead of saved, and NORMALIZE scales every take by the same gain so layers keep their dynamics.
+    struct Cut { size_t take; juce::int64 a, len; float peak; };
+    std::vector<Cut> cuts; juce::StringArray silent; float maxPk = 0;
+    for (size_t ti = 0; ti < asTakes.size(); ++ti) {
+        const auto& tk = asTakes[ti];
+        const juce::int64 w0 = juce::jlimit<juce::int64>(0, n, tk.start), w1 = juce::jlimit<juce::int64>(0, n, tk.start + tk.on + rel + lat);
+        float pk = 0; for (juce::int64 i = w0; i < w1; ++i) pk = std::max(pk, amp(i));
+        if (pk < 0.001f) { silent.add(juce::MidiMessage::getMidiNoteName(tk.note, true, true, 4) + " v" + juce::String(tk.vel)); continue; }
+        juce::int64 on = -1; const float thr = std::max(0.0005f, pk * 0.0316f);   // -30 dB under the take's peak
+        for (juce::int64 i = w0; i < w1; ++i) if (amp(i) >= thr) { on = i; break; }
+        juce::int64 a = on >= 0 ? on - (juce::int64)(0.001 * sr) : tk.start + lat;                        // 1 ms before the onset
+        if (std::llabs(a - (tk.start + lat)) > (juce::int64)(0.05 * sr)) a = tk.start + lat;          // way off: trust the measured latency
+        a = juce::jlimit<juce::int64>(0, n, a);
+        cuts.push_back({ti, a, juce::jlimit<juce::int64>(0, n - a, tk.on + rel), pk}); maxPk = std::max(maxPk, pk);
+    }
+    const float normGain = (as.normalize && maxPk > 1e-4f) ? 0.891f / maxPk : 1.0f;
+    int written = 0, looped = 0;
     juce::WavAudioFormat wav;
-    for (const auto& tk : asTakes) {
-        const juce::int64 a = juce::jlimit<juce::int64>(0, n, tk.start + lat), len = juce::jlimit<juce::int64>(0, n - a, tk.on + rel);
+    for (const auto& c : cuts) {
+        const auto& tk = asTakes[c.take]; const juce::int64 a = c.a, len = c.len;
         if (len < 64) continue;
         juce::AudioBuffer<float> b(2, (int)len);
-        for (int i = 0; i < (int)len; ++i) { b.setSample(0, i, asRecL[(size_t)(a + i)]); b.setSample(1, i, asRecR[(size_t)(a + i)]); }
+        for (int i = 0; i < (int)len; ++i) { b.setSample(0, i, asRecL[(size_t)(a + i)] * normGain); b.setSample(1, i, asRecR[(size_t)(a + i)] * normGain); }
         const int fade = std::min((int)len / 4, (int)(0.005 * sr)); for (int i = 0; i < fade; ++i) { const float g = (float)i / (float)fade; b.applyGain((int)len - 1 - i, 1, g); }
         const juce::String nm = base + "_" + juce::MidiMessage::getMidiNoteName(tk.note, true, true, 4).replace("#", "s") + "_v" + juce::String(tk.vel) + ".wav";
         auto f = dir.getChildFile(nm);
-        std::unique_ptr<juce::OutputStream> os = std::make_unique<juce::FileOutputStream>(f);
-        if (auto w = wav.createWriterFor(os, juce::AudioFormatWriterOptions{}.withSampleRate(sr).withNumChannels(2).withBitsPerSample(24))) { w->writeFromAudioSampleBuffer(b, 0, (int)len); ++written; }
+        {   std::unique_ptr<juce::OutputStream> os = std::make_unique<juce::FileOutputStream>(f);
+            if (auto w = wav.createWriterFor(os, juce::AudioFormatWriterOptions{}.withSampleRate(sr).withNumChannels(2).withBitsPerSample(24))) { w->writeFromAudioSampleBuffer(b, 0, (int)len); ++written; } }
         const size_t ni = (size_t)(std::find(notes.begin(), notes.end(), tk.note) - notes.begin());
         const int lokey = ni == 0 ? 0 : tk.note, hikey = ni + 1 < notes.size() ? notes[ni + 1] - 1 : 127;
         const int vi = (int)std::lround((double)tk.vel * vels / 127.0) - 1;
         const int lovel = vi <= 0 ? 1 : (int)std::lround(127.0 * vi / vels) + 1, hivel = (int)std::lround(127.0 * (vi + 1) / vels);
-        sfz << "<region> sample=" << nm << " lokey=" << lokey << " hikey=" << hikey << " pitch_keycenter=" << tk.note << " lovel=" << lovel << " hivel=" << hivel << "\n";
+        sfz << "<region> sample=" << nm << " lokey=" << lokey << " hikey=" << hikey << " pitch_keycenter=" << tk.note << " lovel=" << lovel << " hivel=" << hivel;
+        if (as.autoLoop) {   // loop inside the held part, so notes can be held longer than they were sampled
+            Sample smp; smp.sr = sr; smp.L.assign(b.getReadPointer(0), b.getReadPointer(0) + len); smp.R.assign(b.getReadPointer(1), b.getReadPointer(1) + len);
+            double ls = 0, le = 0; float xf = 0;
+            if (findLoop(smp, 0.0, (double)std::min<juce::int64>(len - 1, tk.on), ls, le, xf)) { sfz << " loop_mode=loop_sustain loop_start=" << (juce::int64)ls << " loop_end=" << (juce::int64)le << " loop_crossfade=" << juce::String(xf, 4); ++looped; }
+        }
+        sfz << "\n";
     }
     auto sf = dir.getChildFile(base + ".sfz"); sf.replaceWithText(sfz);
     asRecL.clear(); asRecL.shrink_to_fit(); asRecR.clear(); asRecR.shrink_to_fit();
     engine.base[asTrack][MACH].store((float)M_MULTI);
     const bool ok = written > 0 && loadInstrument(asTrack, sf);
-    asStatus = ok ? "Done: " + juce::String(written) + " samples on track " + juce::String(asTrack + 1) + " (Multi Player). Saved in Documents/Digivert/Auto Sampler/" + dir.getFileName()
+    asStatus = ok ? "Done: " + juce::String(written) + " samples on track " + juce::String(asTrack + 1) + " (Multi Player)" + (as.autoLoop ? ", " + juce::String(looped) + " looped" : juce::String()) + ". Saved in Documents/Digivert/Auto Sampler/" + dir.getFileName()
                   : "Recorded, but could not load the instrument (" + juce::String(written) + " files in " + dir.getFullPathName() + ").";
+    lastAutoSamplerWarning = silent.isEmpty() ? juce::String() : "No sound came back for: " + silent.joinIntoString(", ") + ". Check the instrument's range, or raise its level.";
+    if (silent.size()) asStatus += "  " + lastAutoSamplerWarning;
     asState.store(AS_IDLE);
     noteUserActivity();
 }
