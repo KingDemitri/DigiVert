@@ -9,6 +9,10 @@ on:
 
 # The repo is public, so standard runners are free: every push builds and checks everything, Mac included.
 
+env:
+  # Shown on the downloads (Name-Windows-VST3_0.1.12.zip) and inside the plugin. The last number goes up by itself; change 0.1 for a big release.
+  PLUGIN_VERSION: "0.1.${{ github.run_number }}"
+
 jobs:
   test-linux:
     runs-on: ubuntu-24.04
@@ -20,7 +24,7 @@ jobs:
           sudo apt-get install -y libasound2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev \
             libxext-dev libxrender-dev libxcomposite-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev xvfb openbox unzip gdb valgrind
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DDIGIVERT_BUILD_TESTS=ON -DCMAKE_CXX_FLAGS="-g" 
+        run: cmake -B build "-DPLUGIN_VERSION=${{ env.PLUGIN_VERSION }}" -DCMAKE_BUILD_TYPE=Release -DDIGIVERT_BUILD_TESTS=ON -DCMAKE_CXX_FLAGS="-g" 
       - name: Build test apps + VST3
         run: cmake --build build --target DigivertTest DigivertEngineTest Digivert_VST3 -j4
       - name: Run tests
@@ -105,7 +109,7 @@ jobs:
           sudo apt-get install -y libasound2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev \
             libxext-dev libxrender-dev libxcomposite-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev xvfb openbox unzip
       - name: Configure (ASan)
-        run: cmake -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer -g"
+        run: cmake -B build "-DPLUGIN_VERSION=${{ env.PLUGIN_VERSION }}" -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer -g"
       - name: Build VST3
         run: cmake --build build --target Digivert_VST3 -j4
       - name: "pluginval under ASan (several seeds, twice each)"
@@ -123,7 +127,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Configure
-        run: cmake -B build -A x64
+        run: cmake -B build "-DPLUGIN_VERSION=${{ env.PLUGIN_VERSION }}" -A x64
       - name: Build VST3
         run: cmake --build build --config Release --target Digivert_VST3 --parallel
       - name: Enable crash dumps
@@ -187,7 +191,7 @@ jobs:
           Copy-Item -Recurse "build/Digivert_artefacts/Release/VST3/Digivert.vst3" dist/
       - uses: actions/upload-artifact@v5
         with:
-          name: Digivert-Windows-VST3
+          name: Digivert-Windows-VST3_${{ env.PLUGIN_VERSION }}
           path: dist
 
   macos:
@@ -195,7 +199,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: "Configure (universal: Apple Silicon + Intel)"
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+        run: cmake -B build "-DPLUGIN_VERSION=${{ env.PLUGIN_VERSION }}" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
       - name: Build VST3 + AU
         run: cmake --build build --target Digivert_VST3 Digivert_AU -j4
       - name: Ad-hoc sign and collect
@@ -207,5 +211,5 @@ jobs:
           codesign --force --deep -s - dist/Digivert.component
       - uses: actions/upload-artifact@v5
         with:
-          name: Digivert-macOS
+          name: Digivert-macOS_${{ env.PLUGIN_VERSION }}
           path: dist

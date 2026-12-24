@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
-project(Digivert VERSION 0.1.0)
+set(PLUGIN_VERSION "0.1.0" CACHE STRING "Set by GitHub Actions: goes up with every build")
+project(Digivert VERSION ${PLUGIN_VERSION})
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
