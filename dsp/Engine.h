@@ -98,7 +98,7 @@ struct PatHdr {
     uint16_t change = 0;     // steps (at 1X) before a cued/chained pattern takes over; 0 = AUTO (the longest track)
     uint16_t reset = 0;      // steps before every track restarts; 0 = INF
     uint16_t mute = 0;       // PATTERN mute mode: tracks muted in this pattern only
-    uint8_t chordOn = 0, guide = 0, root = 0, scale = 0, shape = 0;   // shape 0 = MAJ (chromatic) / 1-3-5 (scales)
+    uint8_t chordOn = 0, guide = 0, root = 0, scale = 0, shape = 0, unused = 0;   // unused: patterns are compared and hashed as bytes, so no byte may stay unset. shape 0 = MAJ (chromatic) / 1-3-5 (scales)
 };
 struct Pattern {
     TrackSeq t[NUM_TRACKS]; float swing = 50;      // swing 50..80 %

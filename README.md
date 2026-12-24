@@ -81,3 +81,6 @@ Feature map: https://claude.ai/artifact/RaDm9hCppWD5Z9fUdm2e2S
 
 ## Build
 `cmake -B build && cmake --build build --target Digivert_VST3` (GitHub Actions builds Windows, macOS and Linux and runs pluginval).
+
+## Host automation
+Every knob is a host parameter (FL Studio's "Last tweaked", automation clips). `source/HostParams.h` exposes the engine's own values, so patterns, presets and projects keep their format. The 8 x 8 subtracks share 128 slots: a subtrack knob takes one the first time it is turned, and right-click frees it. Step locks and the pattern grid are not host parameters. `testAutomation` in `tests/PluginTest.cpp` visits every page and fails if a knob is missing.
