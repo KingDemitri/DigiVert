@@ -1,6 +1,7 @@
 #pragma once
 #include <JuceHeader.h>
 #include "Engine.h"
+#include "HostParams.h"
 #include <map>
 
 class DigivertProcessor : public juce::AudioProcessor, private juce::Timer {
@@ -32,7 +33,7 @@ public:
     dv::Pattern uiPat;                       // the editable pattern; pushed to the audio thread on change
     void patternChanged() { const juce::SpinLock::ScopedLockType l(patLock); patDirty = true; }
     float getParam(int t, int p) const { return engine.base[t][p].load(); }
-    void setParam(int t, int p, float v) { engine.base[t][p].store(juce::jlimit(dv::kParams[p].lo, dv::kParams[p].hi, v)); }
+    void setParam(int t, int p, float v);                                 // also tells the host, so FL can automate it
     // ---- sample pool (stage 2): every track picks a pool slot with its SAMPLE knob; steps can lock another slot
     int loadSample(int track, const juce::File& f, int lockStep = -1);   // into a free pool slot; returns the slot (0 = failed)
     void useKitSample(int track);
@@ -62,7 +63,17 @@ public:
     static juce::String specString(const InstSpec&);                // "Piano_C#3" -> 49 (C4 = 60), -1 if none
     // ---- subtracks
     float getSubParam(int t, int s, int p) const { return engine.subBase[t][s][p].load(); }
-    void setSubParam(int t, int s, int p, float v) { engine.subBase[t][s][p].store(juce::jlimit(dv::kParams[p].lo, dv::kParams[p].hi, v)); }
+    void setSubParam(int t, int s, int p, float v);
+    // ---- host automation (see HostParams.h). Track knobs have a fixed parameter each; a subtrack knob takes one of
+    //      NUM_AUTO shared slots the first time it is turned (saved with the project).
+    static constexpr int NUM_AUTO = 128;
+    juce::AudioProcessorParameter* hostParam(int t, int sub, int p) const;   // sub = -1: the track's own knob; nullptr = none (yet)
+    void beginEdit(int t, int sub, int p);                                   // around a drag, so the host sees one gesture
+    void endEdit();
+    void setSwing(float v); void beginSwing() { hold(swingParam); }
+    int autoSlotOf(int t, int sub, int p) const;                             // -1 = none
+    int freeAutoSlots() const;
+    void releaseAutoSlot(int slot);
     std::atomic<int> playStep[dv::NUM_TRACKS];       // for the UI playhead (-1 = stopped)
 
     // ---- stage 5: banks of patterns (each = kit + sequence), chains, songs, mutes
@@ -144,6 +155,12 @@ public:
 
     juce::AudioProcessorValueTreeState apvts;
 private:
+    dvhost::HostParam* trackParam[dv::NUM_TRACKS][dv::NUM_P] = {}; dvhost::HostParam* autoParam[NUM_AUTO] = {}; dvhost::HostParam* muteParam[dv::NUM_TRACKS] = {}; dvhost::HostParam* swingParam = nullptr;
+    std::atomic<int> autoKey[NUM_AUTO];                                      // ((t * NUM_SUB + sub) << 9) | p, -1 = free
+    std::atomic<float> hostSwing{-1.0f}, hostSwingUi{-1.0f};                 // from the host: for the audio thread and for uiPat
+    juce::AudioProcessorParameter* held = nullptr;
+    void addHostParams(); void hold(juce::AudioProcessorParameter*); void tellHost(juce::AudioProcessorParameter*); int claimAutoSlot(int t, int sub, int p);
+    juce::String autoSlotString() const; void autoSlotsFrom(const juce::String&); void takeHostSwing();
     static BusesProperties makeBuses() {
         auto b = BusesProperties().withOutput("Main", juce::AudioChannelSet::stereo(), true)
                                   .withInput("Sampler In", juce::AudioChannelSet::stereo(), false);   // Auto Sampler input (off unless the host turns it on)

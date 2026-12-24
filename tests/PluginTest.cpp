@@ -5,6 +5,8 @@
 #include "../source/ToolPanel.h"
 #include <cstdio>
 #include <thread>
+#include <map>
+#include <set>
 #if JUCE_LINUX
  #include <dlfcn.h>
 static void createWindowManagerAtoms() {
@@ -68,11 +70,67 @@ static void click(Component& top, Point<float> pos, bool right = false) {
     mouse(top, pos, {}); mouse(top, pos, right ? ModifierKeys::rightButtonModifier : ModifierKeys::leftButtonModifier); mouse(top, pos, {});
 }
 
+// Every knob on every page must be a host parameter that tells the host when it moves (FL Studio's "Last tweaked").
+static void testAutomation(Head& head) {
+    struct Spy : AudioProcessorListener { std::map<int, int> changed, begun, ended;
+        void audioProcessorParameterChanged(AudioProcessor*, int i, float) override { ++changed[i]; }
+        void audioProcessorChanged(AudioProcessor*, const ChangeDetails&) override {}
+        void audioProcessorParameterChangeGestureBegin(AudioProcessor*, int i) override { ++begun[i]; }
+        void audioProcessorParameterChangeGestureEnd(AudioProcessor*, int i) override { ++ended[i]; }
+        void clear() { changed.clear(); begun.clear(); ended.clear(); } } spy;
+    auto p = std::make_unique<DigivertProcessor>(); p->setPlayHead(&head); p->prepareToPlay(48000, 512);
+    std::set<String> names; int dup = 0, bad = 0;
+    for (auto* q : p->getParameters()) { if (!names.insert(q->getName(200)).second) { ++dup; std::printf("  same name twice: %s\n", q->getName(200).toRawUTF8()); }
+        if (!q->isAutomatable() || q->getText(q->getValue(), 100).isEmpty()) ++bad; }
+    std::printf("%d host parameters\n", p->getParameters().size());
+    CHECK(dup == 0, "host parameter names are unique"); CHECK(bad == 0, "every host parameter is automatable and has a value text");
+    std::unique_ptr<AudioProcessorEditor> edp(p->createEditor()); auto* ed = dynamic_cast<DigivertEditor*>(edp.get()); p->addListener(&spy);
+    int visited = 0, missing = 0, silent = 0; std::set<int> subsSeen;
+    for (int t = 0; t < dv::NUM_TRACKS; ++t) { ed->selectTrackPublic(t);
+        for (int m = 0; m < (t < 8 ? (t == 0 ? (int)dv::M_COUNT : 1) : 1); ++m) { if (t == 0) ed->setMachine(m);
+            for (int sel = (ed->subMode() ? -1 : 0); sel <= (ed->subMode() ? 1 : 0); ++sel) { if (ed->subMode()) ed->setSubSel(sel);
+                for (int pg = 0; pg < 7; ++pg) for (int sb = 0; sb < 5; ++sb) for (int src = 0; src < 6; ++src) { ed->ctlSrc = src; ed->setPage(pg, sb); if (sb >= ed->numSub() || (src > 0 && !ed->ctlPageVisible())) continue;
+                    for (int i = 0; i < 8; ++i) { const int pid = ed->knobParam(i); if (pid < 0) continue; ++visited; const int s = ed->isSubParam(pid) ? ed->subSelected() : -1;
+                        if (pid == dv::MACH) continue;
+                        if (s >= 0) { if (p->freeAutoSlots() == 0) for (int a = 0; a < DigivertProcessor::NUM_AUTO; ++a) p->releaseAutoSlot(a); }
+                        const auto& d = dv::kParams[pid]; const float was = ed->paramValue(pid), to = was > (d.lo + d.hi) / 2 ? d.lo : d.hi; spy.clear(); ed->setParamValue(pid, to);
+                        auto* hp = p->hostParam(t, s, pid);
+                        if (!hp) { ++missing; if (missing < 12) std::printf("  no host parameter: track %d page %d.%d %s\n", t + 1, pg, sb, d.id); }
+                        else if (spy.changed[hp->getParameterIndex()] < 1 || spy.begun[hp->getParameterIndex()] != 1 || spy.ended[hp->getParameterIndex()] != 1) { ++silent; if (silent < 12) std::printf("  host not told: track %d %s\n", t + 1, d.id); }
+                        ed->setParamValue(pid, was); } } } } }
+    std::printf("visited %d knobs\n", visited); CHECK(visited > 1500 && missing == 0, "every knob on every page has a host parameter"); CHECK(silent == 0, "turning any knob tells the host, as one gesture");
+    // a drag is one gesture
+    ed->selectTrackPublic(1); ed->setPage(2, 0); int ki = -1; for (int i = 0; i < 8; ++i) if (ed->knobParam(i) == dv::FREQ) ki = i;
+    auto* fq = p->hostParam(1, -1, dv::FREQ); const int fi = fq->getParameterIndex(); spy.clear(); auto& kn = ed->knobAt(ki); kn.onGesture(true); kn.set(40); kn.set(50); kn.set(60); kn.onGesture(false);
+    CHECK(spy.begun[fi] == 1 && spy.ended[fi] == 1 && spy.changed[fi] == 3, "a knob drag is one automation gesture");
+    // host -> engine, exact round trip of the value, and the knob on screen follows
+    fq->setValue(0.25f); CHECK(std::fabs(p->getParam(1, dv::FREQ) - 31.75f) < 0.01f && std::fabs(ed->paramValue(dv::FREQ) - 31.75f) < 0.01f, "automation from the host moves the engine and the knob");
+    p->setParam(2, dv::PLAY, 2); CHECK(p->hostParam(2, -1, dv::PLAY)->getCurrentValueAsText().containsIgnoreCase("LOOP"), "host shows readable values");
+    // LEVEL used to be overwritten by the host's copy on the next audio block
+    p->setParam(3, dv::LEVEL, 33); render(*p, head, 0.1, 512); CHECK(std::fabs(p->getParam(3, dv::LEVEL) - 33) < 0.05f, "the LEVEL knob holds its value while audio runs");
+    // swing and mutes
+    for (auto* q : p->getParameters()) if (q->getName(50) == "SWING") { q->setValueNotifyingHost(0.5f); render(*p, head, 0.05, 512); MessageManager::getInstance()->runDispatchLoopUntil(200); CHECK(std::fabs(p->uiPat.swing - 65) < 0.6f && std::fabs(p->engine.pat.swing - 65) < 0.6f, "swing can be automated"); }
+    spy.clear(); const bool wasMuted = p->isMuted(4); p->toggleMute(4); int muteTold = 0; for (auto& c : spy.changed) muteTold += p->getParameters()[c.first]->getName(50) == "T5 MUTE"; CHECK(muteTold == 1 && p->isMuted(4) != wasMuted, "mute buttons tell the host"); p->toggleMute(4);
+    // subtrack slots: claimed on first use, kept with the project, free up again
+    for (int a = 0; a < DigivertProcessor::NUM_AUTO; ++a) p->releaseAutoSlot(a);
+    ed->selectTrackPublic(0); ed->setMachine(dv::M_SUB); p->setSubParam(0, 2, dv::FREQ, 44); p->setSubParam(0, 3, dv::PAN, 10);
+    const int s1 = p->autoSlotOf(0, 2, dv::FREQ), s2 = p->autoSlotOf(0, 3, dv::PAN); CHECK(s1 == 0 && s2 == 1, "subtrack knobs take a slot on first use"); CHECK(p->hostParam(0, 2, dv::FREQ)->getName(60) == "T1 SUB 3 FLTR FREQ", "the slot is named after its knob");
+    MemoryBlock mb; p->getStateInformation(mb); auto q = std::make_unique<DigivertProcessor>(); q->setStateInformation(mb.getData(), (int)mb.getSize());
+    CHECK(q->autoSlotOf(0, 2, dv::FREQ) == s1 && q->autoSlotOf(0, 3, dv::PAN) == s2, "slots are saved with the project");
+    q->hostParam(0, 2, dv::FREQ)->setValue(1.0f); CHECK(std::fabs(q->getSubParam(0, 2, dv::FREQ) - 127) < 0.01f, "automation reaches a subtrack after reloading");
+    for (int s = 0; s < 8; ++s) for (int k = 0; k < dv::NUM_P; ++k) if (dv::perSub(k)) p->setSubParam(1, s, k, dv::kParams[k].hi > dv::kParams[k].def ? dv::kParams[k].hi : dv::kParams[k].lo);
+    CHECK(p->freeAutoSlots() == 0 && p->autoSlotOf(0, 2, dv::FREQ) == s1, "a full slot list never steals a used slot"); p->releaseAutoSlot(s1); CHECK(p->autoSlotOf(0, 2, dv::FREQ) < 0 && p->freeAutoSlots() == 1, "a slot can be freed");
+    p->removeListener(&spy); edp.reset();
+}
+
 int main(int argc, char** argv) {
     createWindowManagerAtoms();
     ScopedJuceInitialiser_GUI gui;
     const File outDir(argc > 1 ? argv[1] : File::getCurrentWorkingDirectory().getFullPathName());
     Head head;
+    testAutomation(head);
+    if (SystemStats::getEnvironmentVariable("DV_AUTO", {}).isNotEmpty()) return failures;
+    head = Head();
     {
         auto p = std::make_unique<DigivertProcessor>(); p->setPlayHead(&head);
         p->prepareToPlay(48000, 512);

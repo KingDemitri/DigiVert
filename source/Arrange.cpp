@@ -145,7 +145,7 @@ int DigivertProcessor::rowSteps(const SongRow& r) const {
 // ---------------- mutes ----------------
 void DigivertProcessor::toggleMute(int t) {
     if (t < 0 || t >= NUM_TRACKS) return;
-    if (muteMode == 0) engine.globalMute.store(engine.globalMute.load() ^ (1 << t));
+    if (muteMode == 0) { engine.globalMute.fetch_xor(1 << t); tellHost(muteParam[t]); }
     else { uiPat.hdr.mute = (uint16_t)(uiPat.hdr.mute ^ (1 << t)); patternChanged(); }
     noteUserActivity();
 }

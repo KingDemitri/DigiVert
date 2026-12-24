@@ -16,6 +16,7 @@ static juce::AudioProcessorValueTreeState::ParameterLayout makeLayout() {
 
 DigivertProcessor::DigivertProcessor()
     : AudioProcessor(makeBuses()), apvts(*this, nullptr, "PARAMS", makeLayout()) {
+    addHostParams();
     formats.registerBasicFormats();
     for (auto& p : playStep) p.store(-1);
     starterPattern(uiPat);
@@ -27,6 +28,98 @@ DigivertProcessor::DigivertProcessor()
 }
 
 DigivertProcessor::~DigivertProcessor() { *alive = false; stopTimer(); }
+
+// ---------------- host automation ----------------
+void DigivertProcessor::addHostParams() {
+    using dvhost::HostParam;
+    for (auto& k : autoKey) k.store(-1);
+    for (int t = 0; t < NUM_TRACKS; ++t) for (int p = 0; p < NUM_P; ++p) {
+        if (!dvhost::onTrack(t, p)) continue;
+        const auto& d = kParams[p];
+        auto* h = new HostParam("t" + juce::String(t + 1) + "_" + d.id, dvhost::trackName(t) + " " + dvhost::knobName(p), dvhost::toNorm(p, Engine::defVal(t, p)), d.discrete ? (int)(d.hi - d.lo) + 1 : 0);
+        auto* v = &engine.base[t][p];
+        h->read = [v, p] { return dvhost::toNorm(p, v->load(std::memory_order_relaxed)); };
+        h->write = [v, p](float n) { v->store(dvhost::fromNorm(p, n), std::memory_order_relaxed); };
+        h->text = [p](float n) { return dvhost::valueText(p, dvhost::fromNorm(p, n)); }; h->parse = [p](const juce::String& s) { return dvhost::parseText(p, s); };
+        trackParam[t][p] = h; addParameter(h);
+    }
+    for (int t = 0; t < NUM_TRACKS; ++t) {
+        auto* h = new HostParam("mute" + juce::String(t + 1), dvhost::trackName(t) + " MUTE", 0.0f, 2); const int bit = 1 << t;
+        h->read = [this, bit] { return (engine.globalMute.load() & bit) ? 1.0f : 0.0f; };
+        h->write = [this, bit](float n) { if (n >= 0.5f) engine.globalMute.fetch_or(bit); else engine.globalMute.fetch_and(~bit); };
+        h->text = [](float n) { return juce::String(n >= 0.5f ? "MUTED" : "ON"); }; h->parse = [](const juce::String& s) { return s.equalsIgnoreCase("MUTED") || s.getFloatValue() >= 0.5f ? 1.0f : 0.0f; };
+        muteParam[t] = h; addParameter(h);
+    }
+    swingParam = new HostParam("swing", "SWING", 0.0f, 31);
+    swingParam->read = [this] { const float w = hostSwingUi.load(); return juce::jlimit(0.0f, 1.0f, ((w >= 0 ? w : uiPat.swing) - 50.0f) / 30.0f); };
+    swingParam->write = [this](float n) { const float v = 50.0f + std::round(n * 30.0f); hostSwing.store(v); hostSwingUi.store(v); };
+    swingParam->text = [](float n) { return juce::String(50 + (int)std::lround(n * 30.0f)) + "%"; }; swingParam->parse = [](const juce::String& s) { return juce::jlimit(0.0f, 1.0f, (s.getFloatValue() - 50.0f) / 30.0f); };
+    addParameter(swingParam);
+    for (int i = 0; i < NUM_AUTO; ++i) {
+        auto* h = new HostParam("sub" + juce::String(i + 1), "SUBTRACK SLOT " + juce::String(i + 1), 0.0f, 0); auto* key = &autoKey[i];
+        auto cell = [this](int k) { return &engine.subBase[(k >> 9) / NUM_SUB][(k >> 9) % NUM_SUB][k & 511]; };
+        h->read = [key, cell] { const int k = key->load(); return k < 0 ? 0.0f : dvhost::toNorm(k & 511, cell(k)->load(std::memory_order_relaxed)); };
+        h->write = [key, cell](float n) { const int k = key->load(); if (k >= 0) cell(k)->store(dvhost::fromNorm(k & 511, n), std::memory_order_relaxed); };
+        h->text = [key](float n) { const int k = key->load(); return k < 0 ? juce::String("(free)") : dvhost::valueText(k & 511, dvhost::fromNorm(k & 511, n)); };
+        h->parse = [key](const juce::String& s) { const int k = key->load(); return k < 0 ? 0.0f : dvhost::parseText(k & 511, s); };
+        h->liveName = [key, i] { const int k = key->load(); return k < 0 ? "SUBTRACK SLOT " + juce::String(i + 1) : dvhost::trackName((k >> 9) / NUM_SUB) + " SUB " + juce::String((k >> 9) % NUM_SUB + 1) + " " + dvhost::knobName(k & 511); };
+        autoParam[i] = h; addParameter(h);
+    }
+}
+
+void DigivertProcessor::hold(juce::AudioProcessorParameter* p) { endEdit(); held = p; if (held) held->beginChangeGesture(); }
+void DigivertProcessor::endEdit() { if (auto* p = std::exchange(held, nullptr)) p->endChangeGesture(); }
+void DigivertProcessor::tellHost(juce::AudioProcessorParameter* p) {
+    if (!p || !juce::MessageManager::existsAndIsCurrentThread()) return;
+    if (p != held) p->beginChangeGesture();
+    p->sendValueChangedMessageToListeners(p->getValue());
+    if (p != held) p->endChangeGesture();
+}
+int DigivertProcessor::autoSlotOf(int t, int sub, int p) const { const int want = ((t * NUM_SUB + sub) << 9) | p; for (int i = 0; i < NUM_AUTO; ++i) if (autoKey[i].load() == want) return i; return -1; }
+int DigivertProcessor::freeAutoSlots() const { int n = 0; for (auto& k : autoKey) n += k.load() < 0; return n; }
+int DigivertProcessor::claimAutoSlot(int t, int sub, int p) {
+    if (t < 0 || t >= 8 || sub < 0 || sub >= NUM_SUB) return -1;
+    const int have = autoSlotOf(t, sub, p); if (have >= 0) return have;
+    for (int i = 0; i < NUM_AUTO; ++i) if (autoKey[i].load() < 0) { autoKey[i].store(((t * NUM_SUB + sub) << 9) | p); updateHostDisplay(ChangeDetails().withParameterInfoChanged(true)); return i; }
+    return -1;   // all taken: the knob still works, the host just can't see it
+}
+void DigivertProcessor::releaseAutoSlot(int i) {
+    if (i < 0 || i >= NUM_AUTO) return;
+    if (held == autoParam[i]) endEdit();
+    autoKey[i].store(-1); updateHostDisplay(ChangeDetails().withParameterInfoChanged(true)); }
+juce::AudioProcessorParameter* DigivertProcessor::hostParam(int t, int sub, int p) const {
+    if (t < 0 || t >= NUM_TRACKS || p < 0 || p >= NUM_P) return nullptr;
+    if (sub >= 0) { const int i = autoSlotOf(t, sub, p); return i < 0 ? nullptr : autoParam[i]; }
+    if (p == LEVEL) return apvts.getParameter("lev" + juce::String(t + 1));
+    return trackParam[t][p];
+}
+void DigivertProcessor::beginEdit(int t, int sub, int p) { if (sub >= 0) claimAutoSlot(t, sub, p); hold(hostParam(t, sub, p)); }
+void DigivertProcessor::setParam(int t, int p, float v) {
+    v = juce::jlimit(kParams[p].lo, kParams[p].hi, v);
+    const float before = engine.base[t][p].exchange(v);
+    if (p == LEVEL) {   // the level lives in the host parameter; the audio thread copies it to the engine every block
+        if (auto* lp = apvts.getParameter("lev" + juce::String(t + 1))) { const bool own = lp != held; if (own) lp->beginChangeGesture(); lp->setValueNotifyingHost(lp->convertTo0to1(v)); if (own) lp->endChangeGesture(); }
+        return; }
+    if (std::fabs(before - v) > 1e-6f) tellHost(trackParam[t][p]);
+}
+void DigivertProcessor::setSubParam(int t, int s, int p, float v) {
+    v = juce::jlimit(kParams[p].lo, kParams[p].hi, v);
+    if (std::fabs(engine.subBase[t][s][p].exchange(v) - v) <= 1e-6f) return;
+    const int i = juce::MessageManager::existsAndIsCurrentThread() ? claimAutoSlot(t, s, p) : -1;
+    if (i >= 0) tellHost(autoParam[i]);
+}
+void DigivertProcessor::setSwing(float v) { hostSwing.store(-1.0f); hostSwingUi.store(-1.0f); uiPat.swing = juce::jlimit(50.0f, 80.0f, v); patternChanged(); tellHost(swingParam); }
+void DigivertProcessor::takeHostSwing() { const float v = hostSwingUi.exchange(-1.0f); if (v < 0) return; const juce::SpinLock::ScopedLockType l(patLock); uiPat.swing = v; activeDirty = true; }
+juce::String DigivertProcessor::autoSlotString() const { juce::StringArray a; for (int i = 0; i < NUM_AUTO; ++i) { const int k = autoKey[i].load(); if (k >= 0) a.add(juce::String(i) + ":" + juce::String((k >> 9) / NUM_SUB) + ":" + juce::String((k >> 9) % NUM_SUB) + ":" + kParams[k & 511].id); } return a.joinIntoString(","); }
+void DigivertProcessor::autoSlotsFrom(const juce::String& s) {
+    int want[NUM_AUTO]; std::fill(want, want + NUM_AUTO, -1);
+    for (auto& e : juce::StringArray::fromTokens(s, ",", "")) { const auto f = juce::StringArray::fromTokens(e, ":", ""); if (f.size() != 4) continue;
+        const int i = f[0].getIntValue(), t = f[1].getIntValue(), sb = f[2].getIntValue(); int p = -1; for (int k = 0; k < NUM_P; ++k) if (f[3] == kParams[k].id) p = k;
+        if (i >= 0 && i < NUM_AUTO && t >= 0 && t < 8 && sb >= 0 && sb < NUM_SUB && p >= 0) want[i] = ((t * NUM_SUB + sb) << 9) | p; }
+    bool diff = false; for (int i = 0; i < NUM_AUTO; ++i) diff |= autoKey[i].exchange(want[i]) != want[i];
+    if (diff) { auto tell = [this, a = alive] { if (*a) updateHostDisplay(ChangeDetails().withParameterInfoChanged(true)); };
+        if (juce::MessageManager::existsAndIsCurrentThread()) tell(); else juce::MessageManager::callAsync(tell); }
+}
 
 bool DigivertProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const {
     if (layouts.getMainOutputChannelSet() != juce::AudioChannelSet::stereo()) return false;
@@ -52,6 +145,7 @@ void DigivertProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
         if (l.isLocked()) {
             const int fs = engine.forceSlot.load(); const int audioSlot = fs >= 0 ? fs : engine.curSlot;
             if (patDirty && uiSlotA.load() == audioSlot) { std::memcpy((void*)&engine.pat, (const void*)&uiPat, sizeof(Pattern)); patDirty = false; }
+            if (const float sw = hostSwing.exchange(-1.0f); sw >= 0) engine.pat.swing = sw;
             if (playDirty) { engine.playList = uiPlay; playDirty = false; }
         } }
     // Auto Sampler input: the input bus shares channels with the outputs, so copy it before rendering
@@ -682,9 +776,11 @@ juce::String DigivertProcessor::specString(const InstSpec& sp) {
 
 void DigivertProcessor::getStateInformation(juce::MemoryBlock& dest) {
     const juce::ScopedLock l(stateLock);
+    takeHostSwing();
     juce::ValueTree root("DIGIVERT_STATE");
     root.setProperty("engine", stateString(), nullptr);
     root.setProperty("scale", uiScale, nullptr);
+    if (const auto as1 = autoSlotString(); as1.isNotEmpty()) root.setProperty("autoSlots", as1, nullptr);
     root.appendChild(apvts.copyState(), nullptr);
     juce::MemoryOutputStream mo(dest, false); root.writeToStream(mo);
 }
@@ -695,7 +791,9 @@ void DigivertProcessor::setStateInformation(const void* data, int size) {
     if (!root.isValid() || !root.hasType("DIGIVERT_STATE")) return;
     uiScale = (float)(double)root.getProperty("scale", 1.0);
     auto p = root.getChildWithName(apvts.state.getType()); if (p.isValid()) apvts.replaceState(p);
+    hostSwing.store(-1.0f); hostSwingUi.store(-1.0f);
     applyStateString(root["engine"].toString(), true);
+    autoSlotsFrom(root["autoSlots"].toString());
     history.clear(); historyPos = -1; baseline = 0;
 }
 
@@ -743,6 +841,7 @@ void DigivertProcessor::redo() { const juce::ScopedLock l(stateLock); captureIfC
 void DigivertProcessor::timerCallback() {
     {   const juce::ScopedTryLock l(stateLock);
         if (l.isLocked()) {
+            takeHostSwing();
             syncFromAudio();
             if (engine.seqMode.load() == 0 && uiMode != MODE_PATTERN) uiMode = MODE_PATTERN;   // a program change left chain/song mode
             const int st = asState.load(); if (st == AS_DONE) asFinish();

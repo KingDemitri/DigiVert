@@ -33,6 +33,7 @@ void Knob::paint(juce::Graphics& g) {
 void Knob::mouseDown(const juce::MouseEvent& e) {
     if (e.mods.isPopupMenu()) { if (onMenu) onMenu(); else if (onClear) onClear(); repaint(); return; }
     dragStart = (float)e.position.y; startVal = get ? get() : 0;
+    if (onGesture) onGesture(true);
 }
 void Knob::mouseDrag(const juce::MouseEvent& e) {
     if (!set || e.mods.isPopupMenu()) return;
@@ -156,7 +157,8 @@ DigivertEditor::DigivertEditor(DigivertProcessor& p) : AudioProcessorEditor(p), 
     kindBtn.setTooltip("Switch the selected step between a NOTE trig (plays) and a LOCK trig (only changes settings).");
 
     swing.name = "SWING"; swing.lo = 50; swing.hi = 80; swing.def = 50; swing.discrete = true;
-    swing.get = [this] { return proc.uiPat.swing; }; swing.set = [this](float v) { proc.uiPat.swing = v; proc.patternChanged(); };
+    swing.get = [this] { return proc.uiPat.swing; }; swing.set = [this](float v) { proc.setSwing(v); };
+    swing.onGesture = [this](bool on) { if (on) proc.beginSwing(); else proc.endEdit(); };
     swing.fmt = [](float v) { return juce::String((int)v) + "%"; }; swing.setTooltip("Swing: delays every second step.");
 
     // step editor knobs: NOTE VEL LEN PROB COND MICRO RETRIG RATE R.VEL
@@ -205,6 +207,7 @@ DigivertEditor::DigivertEditor(DigivertProcessor& p) : AudioProcessorEditor(p), 
         k.set = [this, i](float v) { const int pid = knobParam(i); if (pid >= 0) setParamValue(pid, v); };
         k.isLocked = [this, i] { const int pid = knobParam(i); return stepSel >= 0 && pid >= 0 && laneSteps()[stepSel].findLock(pid) != nullptr; };
         k.onClear = [this, i] { const int pid = knobParam(i); if (stepSel >= 0 && pid >= 0) { laneSteps()[stepSel].clearLock(pid); proc.patternChanged(); } };
+        k.onGesture = [this, i](bool on) { if (!on) { proc.endEdit(); return; } const int pid = knobParam(i); if (pid >= 0 && stepSel < 0) proc.beginEdit(track, isSubParam(pid) ? subSel : -1, pid); };
         k.onMenu = [this, i] { knobMenu(i); };
         k.fmt = [this, i](float v) { return fmtParam(knobParam(i), v); };
     }
@@ -223,7 +226,7 @@ DigivertEditor::DigivertEditor(DigivertProcessor& p) : AudioProcessorEditor(p), 
     startTimerHz(30);
 }
 
-DigivertEditor::~DigivertEditor() { stopTimer(); }
+DigivertEditor::~DigivertEditor() { stopTimer(); proc.endEdit(); }
 
 void DigivertEditor::resized() {
     const float s = (float)getWidth() / (float)W;
@@ -317,9 +320,10 @@ void DigivertEditor::pulseOp(int op) {
 
 void DigivertEditor::pickFx(int p, int type) {
     // A plain pick (no step selected) also loads the effect's starting knob values, like choosing a machine on the hardware.
-    const int before = (int)paramValue(p);
+    // The knobs go first, so the effect type is the one FL shows as last tweaked.
+    if (stepSel < 0 && type != (int)paramValue(p)) { const int base = p == FX1T ? F1A : F2A; for (int k = 0; k < 8; ++k) proc.setParam(track, base + k, kFx[type].def[k]); }
     setParamValue(p, (float)type);
-    if (stepSel < 0 && type != before) { const int base = p == FX1T ? F1A : F2A; for (int k = 0; k < 8; ++k) proc.setParam(track, base + k, kFx[type].def[k]); refreshKnobs(); }
+    refreshKnobs();
 }
 
 void DigivertEditor::setMachine(int m) {
@@ -940,6 +944,11 @@ bool DigivertEditor::keyPressed(const juce::KeyPress& k) {
 
 void DigivertEditor::timerCallback() {
     undoBtn.setEnabled(proc.canUndo()); redoBtn.setEnabled(proc.canRedo());
+    {   // FL may be moving the knobs: keep them live, and re-label them when it changes the machine or an effect
+        const int types = track * 1000000 + machine() * 10000 + (int)proc.getParam(track, FX1T) * 100 + (int)proc.getParam(track, FX2T);
+        if (types != shownTypes) { if (shownTypes >= 0 && shownTypes / 1000000 == track && shownTypes / 10000 != types / 10000) { subSel = 0; stepSel = -1; } shownTypes = types; refreshKnobs(); content.repaint(); }
+        for (auto& k : knobs) if (k.isVisible()) k.repaint();
+        swing.repaint(); }
     {   const juce::String pt = "PTN " + DigivertProcessor::patName(proc.activeSlot()); if (ptnBtn.getButtonText() != pt) { ptnBtn.setButtonText(pt); refreshKnobs(); content.repaint(); }
         const int pv = panelView();
         ptnBtn.setColour(juce::TextButton::buttonColourId, pv == 0 ? pal::accent.withAlpha(0.8f) : pal::panel2);
@@ -978,6 +987,12 @@ void DigivertEditor::knobMenu(int i) {
     m.addItem(4, "Clear this knob's locks on the whole track", audio);
     m.addSeparator();
     m.addItem(5, "Reset to default");
+    if (isSubParam(pid) && stepSel < 0) {   // subtrack knobs share the automation slots
+        const int slot = proc.autoSlotOf(track, subSel, pid);
+        if (slot >= 0) m.addItem(6, "Free its FL automation slot (" + juce::String(slot + 1) + ")");
+        else if (proc.freeAutoSlots() == 0) m.addItem(-1, "FL automation: all " + juce::String(DigivertProcessor::NUM_AUTO) + " subtrack slots are in use", false);
+        else m.addItem(7, "Make it available to FL automation");
+    }
     m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&knobs[i]), [safe = juce::Component::SafePointer<DigivertEditor>(this), pid](int r) { if (safe && r > 0) safe->knobMenuResult(pid, r); });
 }
 void DigivertEditor::knobMenuResult(int pid, int r) {
@@ -985,6 +1000,8 @@ void DigivertEditor::knobMenuResult(int pid, int r) {
     if (r == 1 && stepSel >= 0) { laneSteps()[stepSel].clearLock(pid); proc.patternChanged(); }
     else if (r == 2 || r == 3) lockAll(pid, v, r == 3);
     else if (r == 4) clearParamLocks(pid);
+    else if (r == 6) proc.releaseAutoSlot(proc.autoSlotOf(track, subSel, pid));
+    else if (r == 7) { proc.beginEdit(track, subSel, pid); proc.endEdit(); }
     else if (r == 5) { if (stepSel >= 0) { laneSteps()[stepSel].clearLock(pid); proc.patternChanged(); } else setParamValue(pid, Engine::defVal(track, pid)); }
     proc.noteUserActivity(); refreshKnobs(); content.repaint();
 }

@@ -9,12 +9,14 @@ const juce::Colour bg{0xff16171b}, panel{0xff22242a}, panel2{0xff2c2f36}, text{0
 // A knob: drag up/down (Shift = fine), double-click = default, right-click = clear the step's lock.
 struct Knob : juce::Component, juce::SettableTooltipClient {
     std::function<float()> get; std::function<void(float)> set; std::function<juce::String(float)> fmt;
+    std::function<void(bool)> onGesture;   // true = a drag starts, false = it ended (one automation gesture for the host)
     std::function<void()> onClear, onMenu; std::function<bool()> isLocked;
     std::vector<float> snapPts;   // Ctrl-drag snaps to these (comb FREQ: the C notes)
     juce::String name; float lo = 0, hi = 127, def = 0; bool discrete = false; float snap = 0; float dragStart = 0, startVal = 0;
     void paint(juce::Graphics&) override;
     void mouseDown(const juce::MouseEvent&) override;
     void mouseDrag(const juce::MouseEvent&) override;
+    void mouseUp(const juce::MouseEvent&) override { if (onGesture) onGesture(false); }
     void mouseDoubleClick(const juce::MouseEvent&) override;
     void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
 };
@@ -70,6 +72,8 @@ private:
     void loadSampleDialog();
   public:
     int knobParam(int i) const;
+    Knob& knobAt(int i) { return knobs[i]; }   // for tests
+    int subSelected() const { return subSel; }
   private:
   public:   // used by the headless test
     int machine() const { return track < 8 ? (int)std::round(proc.getParam(track, dv::MACH)) : 0; }
@@ -109,6 +113,7 @@ private:
     juce::String waveInfo();
     // waveform cache
     const dv::Sample* waveSmp = nullptr; std::vector<float> waveMin, waveMax;
+    int shownTypes = -1;                             // machine and FX types on screen: the host can change them
     int dragSlice = -1, dragKind = 0;   // 0 start (linked to the previous end), 1 last end, 2 loop point
     int sliceCount = 16; bool transients = false; int selSlice = -1;
 
